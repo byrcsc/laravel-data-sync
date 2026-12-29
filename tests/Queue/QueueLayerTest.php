@@ -27,6 +27,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 beforeEach(function (): void {
     Schema::create('products', function (Blueprint $table): void {
@@ -266,8 +267,9 @@ it('fails the run of a file job whose worker died, unless something else ends it
     app(SyncManager::class)->queue('products');
     $job = Queue::pushed(ProcessFileJob::class)->sole();
     $run = SyncRun::query()->sole();
+    $batchId = (string) Str::orderedUuid();
     DB::table('job_batches')->insert([
-        'id' => 'batch-1',
+        'id' => $batchId,
         'name' => 'data-sync',
         'total_jobs' => $chunkJobs,
         'pending_jobs' => $chunkJobs,
@@ -276,7 +278,7 @@ it('fails the run of a file job whose worker died, unless something else ends it
         'options' => serialize([]),
         'created_at' => now()->getTimestamp(),
     ]);
-    $run->forceFill(['status' => $before, 'batch_id' => 'batch-1'])->save();
+    $run->forceFill(['status' => $before, 'batch_id' => $batchId])->save();
 
     $job->failed(new MaxAttemptsExceededException('The job was attempted too many times.'));
 

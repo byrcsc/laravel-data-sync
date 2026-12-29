@@ -30,6 +30,10 @@ it('drops the values a driver message quotes', function (string $message, string
         "SQLSTATE[22P02]: invalid input syntax for type integer: \"Jane Doe\"\nCONTEXT:  unnamed portal parameter $1 = 'Jane Doe'",
         'SQLSTATE[22P02]: invalid input syntax for type integer: [hidden]',
     ],
+    'postgres SQL excerpt' => [
+        "SQLSTATE[42P01]: relation \"people\" does not exist\nLINE 1: select * from \"people\" where \"name\" = 'Jane Doe'\n                      ^",
+        'SQLSTATE[42P01]: relation "people" does not exist',
+    ],
     'postgres out of range' => [
         'SQLSTATE[22003]: value "99999999999" is out of range for type integer',
         'SQLSTATE[22003]: value [hidden] is out of range for type integer',

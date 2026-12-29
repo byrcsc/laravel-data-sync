@@ -16,7 +16,8 @@ final class ErrorText
     public const int MAX_BYTES = 60_000;
 
     /**
-     * Driver messages that quote a value from the row, and what replaces them.
+     * Driver messages that quote a value from the row or part of the SQL, and what
+     * replaces them.
      */
     private const array QUOTED_VALUES = [
         "/Duplicate entry '.*' for key/s" => 'Duplicate entry [hidden] for key',
@@ -26,7 +27,7 @@ final class ErrorText
         '/(invalid input (?:syntax|value) for [^:]+): ".*"/s' => '$1: [hidden]',
         '/(value) ".*" (is out of range)/s' => '$1 [hidden] $2',
         '/(field value out of range): ".*"/s' => '$1: [hidden]',
-        '/\s*(?:DETAIL|CONTEXT):.*/s' => '',
+        '/\s*(?:LINE \d+|DETAIL|QUERY|CONTEXT):.*/s' => '',
     ];
 
     /**
