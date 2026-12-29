@@ -27,7 +27,7 @@ final readonly class FetchApiSnapshot
         private StageSnapshot $stageSnapshot,
     ) {}
 
-    public function __invoke(ApiSyncDefinition $definition, bool $force = false): DiscoveryResult
+    public function __invoke(ApiSyncDefinition $definition, bool $force = false, bool $dryRun = false): DiscoveryResult
     {
         return ($this->stageSnapshot)(
             $definition,
@@ -38,6 +38,7 @@ final readonly class FetchApiSnapshot
                 $exception,
             ),
             $force,
+            $dryRun,
         );
     }
 

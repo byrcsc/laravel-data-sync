@@ -8,12 +8,14 @@ use ByRcsc\LaravelDataSync\Data\ChunkResult;
 use ByRcsc\LaravelDataSync\Data\ChunkRow;
 use ByRcsc\LaravelDataSync\Data\RunResult;
 use ByRcsc\LaravelDataSync\Definitions\SyncDefinition;
-use ByRcsc\LaravelDataSync\Enums\RunStatus;
 use ByRcsc\LaravelDataSync\Enums\WriteStrategy;
+use ByRcsc\LaravelDataSync\Exceptions\AtomicRunRejectedException;
 use ByRcsc\LaravelDataSync\Exceptions\MaxErrorsExceededException;
 use ByRcsc\LaravelDataSync\Models\SyncFile;
+use ByRcsc\LaravelDataSync\Models\SyncRowFailure;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\Support\ChunkSize;
+use Illuminate\Database\Eloquent\Collection;
 use RuntimeException;
 use Throwable;
 
@@ -38,14 +40,16 @@ final readonly class ProcessFile
         ?SyncRun $existingRun = null,
         bool $dryRun = false,
     ): RunResult {
-        $run = $this->startRun->start($definition, $file, $existingRun, $dryRun);
-        $writeStrategy = $run->write_strategy;
-
-        if (! $writeStrategy instanceof WriteStrategy) {
-            throw new RuntimeException("Run [{$run->ulid}] has no row-sync write strategy.");
-        }
+        $run = $existingRun ?? $this->startRun->createPending($definition, $file, $dryRun);
 
         try {
+            $this->startRun->start($definition, $file, $run, $dryRun);
+            $writeStrategy = $run->write_strategy;
+
+            if (! $writeStrategy instanceof WriteStrategy) {
+                throw new RuntimeException("Run [{$run->ulid}] has no row-sync write strategy.");
+            }
+
             $totals = $definition->atomic()
                 ? $this->processAtomically($definition, $file, $run, $writeStrategy, $dryRun)
                 : $this->processInChunks($definition, $file, $run, $writeStrategy, dryRun: $dryRun);
@@ -76,17 +80,59 @@ final readonly class ProcessFile
         bool $dryRun,
     ): ChunkResult {
         $modelClass = $definition->model();
+        $connection = (new $modelClass)->getConnection();
+        $connection->beginTransaction();
 
-        return (new $modelClass)->getConnection()->transaction(
-            fn (): ChunkResult => $this->processInChunks(
+        try {
+            $totals = $this->processInChunks(
                 $definition,
                 $file,
                 $run,
                 $writeStrategy,
                 saveProgress: false,
                 dryRun: $dryRun,
-            ),
-        );
+            );
+
+            if ($totals->failed > 0 && ! $dryRun) {
+                throw AtomicRunRejectedException::for($definition::class, $totals->failed);
+            }
+
+            $connection->commit();
+
+            return $totals;
+        } catch (AtomicRunRejectedException|MaxErrorsExceededException $exception) {
+            $failures = $run->failures()->get();
+            $connection->rollBack();
+            $this->keepFailures($run, $failures);
+
+            throw $exception;
+        } catch (Throwable $exception) {
+            $connection->rollBack();
+
+            throw $exception;
+        }
+    }
+
+    /**
+     * The rollback also removes the row failures when the models share a
+     * connection with the package tables, so they are written again.
+     *
+     * @param  Collection<int, SyncRowFailure>  $failures
+     */
+    private function keepFailures(SyncRun $run, Collection $failures): void
+    {
+        $run->refresh();
+
+        if (! $run->failures()->exists()) {
+            foreach ($failures as $failure) {
+                $failure->replicate()->save();
+            }
+        }
+
+        $this->saveTotals($run, new ChunkResult(
+            total: $failures->count(),
+            failed: $failures->count(),
+        ));
     }
 
     private function processInChunks(
@@ -125,11 +171,7 @@ final readonly class ProcessFile
             $totals = $this->consumeChunk($definition, $run, $writeStrategy, $chunk, $totals, $saveProgress, $dryRun);
         }
 
-        $status = $totals->failed > 0
-            ? RunStatus::CompletedWithErrors
-            : RunStatus::Completed;
-
-        $this->saveTotals($run, $totals, $status, finished: true);
+        $this->saveTotals($run, $totals);
 
         return $totals;
     }
@@ -156,7 +198,7 @@ final readonly class ProcessFile
         );
 
         if ($saveProgress) {
-            $this->saveTotals($run, $combined, RunStatus::Running);
+            $this->saveTotals($run, $combined);
         }
 
         $maximum = $definition->maxErrors();
@@ -168,20 +210,14 @@ final readonly class ProcessFile
         return $combined;
     }
 
-    private function saveTotals(
-        SyncRun $run,
-        ChunkResult $totals,
-        RunStatus $status,
-        bool $finished = false,
-    ): void {
+    private function saveTotals(SyncRun $run, ChunkResult $totals): void
+    {
         $run->forceFill([
-            'status' => $status,
             'rows_total' => $totals->total,
             'rows_created' => $totals->created,
             'rows_updated' => $totals->updated,
             'rows_skipped' => $totals->skipped,
             'rows_failed' => $totals->failed,
-            'finished_at' => $finished ? now() : null,
         ])->save();
     }
 }

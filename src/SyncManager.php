@@ -23,8 +23,10 @@ use ByRcsc\LaravelDataSync\Definitions\TransferDefinitionValidator;
 use ByRcsc\LaravelDataSync\Exceptions\InvalidDefinitionException;
 use ByRcsc\LaravelDataSync\Jobs\ProcessFileJob;
 use ByRcsc\LaravelDataSync\Jobs\TransferFileJob;
+use ByRcsc\LaravelDataSync\Models\SyncFile;
 use ByRcsc\LaravelDataSync\Support\ConfigurationValidator;
 use ByRcsc\LaravelDataSync\Support\QueueOptions;
+use Throwable;
 
 final class SyncManager
 {
@@ -91,27 +93,22 @@ final class SyncManager
         bool $dryRun = false,
     ): RunReport {
         $definition = $this->definition($name);
-        $discovery = $this->collect($definition, $force);
+        $discovery = $this->collect($definition, $force, $dryRun);
         $runs = [];
+        $failure = null;
 
         foreach ($discovery->files as $file) {
-            if ($definition instanceof TransferDefinition) {
-                $runs[] = ($this->transferFile)($definition, $file, dryRun: $dryRun);
-
-                continue;
+            try {
+                $runs[] = $this->process($definition, $file, $dryRun);
+            } catch (Throwable $exception) {
+                // The file's own run records its failure, so the files after it
+                // still get their turn.
+                $failure ??= $exception;
             }
+        }
 
-            if ($definition instanceof SyncDefinition) {
-                $runs[] = ($this->processFile)(
-                    $definition,
-                    $file,
-                    dryRun: $dryRun,
-                );
-
-                continue;
-            }
-
-            throw InvalidDefinitionException::unknownName($name);
+        if ($failure instanceof Throwable) {
+            throw $failure;
         }
 
         return new RunReport(
@@ -161,16 +158,25 @@ final class SyncManager
         );
     }
 
+    private function process(Definition $definition, SyncFile $file, bool $dryRun): RunResult
+    {
+        return match (true) {
+            $definition instanceof TransferDefinition => ($this->transferFile)($definition, $file, dryRun: $dryRun),
+            $definition instanceof SyncDefinition => ($this->processFile)($definition, $file, dryRun: $dryRun),
+            default => throw InvalidDefinitionException::unknownName($definition->name()),
+        };
+    }
+
     /**
      * An API or database definition produces its own payload by fetching it;
      * every other definition finds one already sitting on a disk.
      */
-    private function collect(Definition $definition, bool $force): DiscoveryResult
+    private function collect(Definition $definition, bool $force, bool $dryRun = false): DiscoveryResult
     {
         return match (true) {
-            $definition instanceof ApiSyncDefinition => ($this->fetchApiSnapshot)($definition, $force),
-            $definition instanceof DatabaseSyncDefinition => ($this->fetchDatabaseSnapshot)($definition, $force),
-            default => ($this->discoverFiles)($definition, $force),
+            $definition instanceof ApiSyncDefinition => ($this->fetchApiSnapshot)($definition, $force, $dryRun),
+            $definition instanceof DatabaseSyncDefinition => ($this->fetchDatabaseSnapshot)($definition, $force, $dryRun),
+            default => ($this->discoverFiles)($definition, $force, $dryRun),
         };
     }
 }

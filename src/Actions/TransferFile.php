@@ -37,9 +37,10 @@ final readonly class TransferFile
         ?SyncRun $existingRun = null,
         bool $dryRun = false,
     ): RunResult {
-        $run = $this->startRun->start($definition, $file, $existingRun, $dryRun);
+        $run = $existingRun ?? $this->startRun->createPending($definition, $file, $dryRun);
 
         try {
+            $this->startRun->start($definition, $file, $run, $dryRun);
             $segments = (new FilenamePattern($definition->filenamePattern()))
                 ->match((string) $file->filename);
 

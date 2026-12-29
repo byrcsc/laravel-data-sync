@@ -29,7 +29,7 @@ final readonly class FetchDatabaseSnapshot
         private InspectSourceSchema $inspectSchema,
     ) {}
 
-    public function __invoke(DatabaseSyncDefinition $definition, bool $force = false): DiscoveryResult
+    public function __invoke(DatabaseSyncDefinition $definition, bool $force = false, bool $dryRun = false): DiscoveryResult
     {
         return ($this->stageSnapshot)(
             $definition,
@@ -40,6 +40,7 @@ final readonly class FetchDatabaseSnapshot
                 $exception,
             ),
             $force,
+            $dryRun,
         );
     }
 

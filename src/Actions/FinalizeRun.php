@@ -12,14 +12,14 @@ use ByRcsc\LaravelDataSync\Events\SyncCompleted;
 use ByRcsc\LaravelDataSync\Events\SyncFailed;
 use ByRcsc\LaravelDataSync\Models\SyncFile;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
-use Illuminate\Contracts\Events\Dispatcher;
+use ByRcsc\LaravelDataSync\Support\ErrorText;
 use Throwable;
 
 final readonly class FinalizeRun
 {
     public function __construct(
         private ArchiveFile $archiveFile,
-        private Dispatcher $events,
+        private DispatchRunEvent $dispatchEvent,
         private TrackWatermark $watermark,
     ) {}
 
@@ -35,13 +35,9 @@ final readonly class FinalizeRun
         $archivePath = null;
 
         if ($run->dry_run) {
-            $this->archiveFile->discardStaged($definition, $file);
+            $this->archiveFile->discardStaged($definition, $file, $run);
         } else {
             $archivePath = ($this->archiveFile)($definition, $file, $run);
-            $file->forceFill([
-                'status' => $this->settled($definition, $status),
-                'last_processed_at' => now(),
-            ])->save();
         }
 
         $run->forceFill([
@@ -51,14 +47,12 @@ final readonly class FinalizeRun
             'finished_at' => now(),
         ])->save();
 
-        if ($status === RunStatus::Completed && ! $run->dry_run) {
-            // A partial or failed run leaves the watermark where it was, so the
-            // next fetch asks for the same window again.
-            $this->watermark->commitFor($definition, $file);
+        if (! $run->dry_run) {
+            $this->settleFile($definition, $file, $status);
         }
 
         $completed = $run->fresh() ?? $run;
-        $this->events->dispatch(new SyncCompleted($completed));
+        ($this->dispatchEvent)(new SyncCompleted($completed));
 
         return $completed;
     }
@@ -72,7 +66,7 @@ final readonly class FinalizeRun
         $archivePath = null;
 
         if ($run->dry_run) {
-            $this->archiveFile->discardStaged($definition, $file);
+            $this->archiveFile->discardStaged($definition, $file, $run);
         } else {
             $file->forceFill(['status' => SyncFileStatus::Failed])->save();
 
@@ -86,11 +80,11 @@ final readonly class FinalizeRun
         $run->forceFill([
             'status' => RunStatus::Failed,
             'archive_path' => $archivePath,
-            'error_summary' => $exception->getMessage(),
+            'error_summary' => ErrorText::for($exception),
             'finished_at' => now(),
         ])->save();
         $failed = $run->fresh() ?? $run;
-        $this->events->dispatch(new SyncFailed($failed));
+        ($this->dispatchEvent)(new SyncFailed($failed));
 
         return $failed;
     }
@@ -100,16 +94,24 @@ final readonly class FinalizeRun
         SyncFile $file,
         SyncRun $run,
     ): SyncRun {
-        $archivePath = $this->archiveFile->preserveFailed($definition, $file, $run);
+        $archivePath = null;
+        $summary = 'Queue batch was cancelled.';
         $file->forceFill(['status' => SyncFileStatus::Failed])->save();
+
+        try {
+            $archivePath = $this->archiveFile->preserveFailed($definition, $file, $run);
+        } catch (Throwable $exception) {
+            $summary = ErrorText::for($exception);
+        }
+
         $run->forceFill([
             'status' => RunStatus::Cancelled,
             'archive_path' => $archivePath,
-            'error_summary' => 'Queue batch was cancelled.',
+            'error_summary' => $summary,
             'finished_at' => now(),
         ])->save();
         $cancelled = $run->fresh() ?? $run;
-        $this->events->dispatch(new SyncFailed($cancelled));
+        ($this->dispatchEvent)(new SyncFailed($cancelled));
 
         return $cancelled;
     }
@@ -120,7 +122,7 @@ final readonly class FinalizeRun
         SyncRun $run,
         string $reason,
     ): SyncRun {
-        $this->archiveFile->discardStaged($definition, $file);
+        $this->archiveFile->discardStaged($definition, $file, $run);
         $file->forceFill([
             'status' => SyncFileStatus::Completed,
             'last_processed_at' => now(),
@@ -133,22 +135,42 @@ final readonly class FinalizeRun
             'finished_at' => now(),
         ])->save();
         $completed = $run->fresh() ?? $run;
-        $this->events->dispatch(new SyncCompleted($completed));
+        ($this->dispatchEvent)(new SyncCompleted($completed));
 
         return $completed;
     }
 
     /**
-     * A window a snapshot source returned is only settled once every row in it landed, so a
-     * partial run leaves the snapshot eligible and the next fetch of the same
-     * window is processed rather than skipped by the ledger. A file sitting on a
-     * disk is settled by having been processed at all, which is v1 behaviour.
+     * Ends a queued run whose file another run processed while it waited. No
+     * event is dispatched, because nothing was processed.
      */
-    private function settled(Definition $definition, RunStatus $status): SyncFileStatus
+    public function supersede(SyncRun $run, SyncRun $processedBy): void
     {
-        return $definition instanceof SnapshotSyncDefinition && $status !== RunStatus::Completed
-            ? SyncFileStatus::Failed
-            : SyncFileStatus::Completed;
+        $run->forceFill([
+            'status' => RunStatus::Completed,
+            'error_summary' => "Run [{$processedBy->ulid}] processed this file while this run waited in the queue.",
+            'finished_at' => now(),
+        ])->save();
+    }
+
+    /**
+     * Records in the ledger what a run over the whole payload settled. A window a
+     * snapshot source returned is only settled once every row in it landed, so a
+     * partial run leaves the snapshot eligible and the watermark where it was, and
+     * the next fetch reads the same window again. A file sitting on a disk is
+     * settled by having been processed at all, which is v1 behaviour.
+     */
+    public function settleFile(Definition $definition, SyncFile $file, RunStatus $status): void
+    {
+        $unsettled = $definition instanceof SnapshotSyncDefinition && $status !== RunStatus::Completed;
+        $file->forceFill([
+            'status' => $unsettled ? SyncFileStatus::Failed : SyncFileStatus::Completed,
+            'last_processed_at' => now(),
+        ])->save();
+
+        if ($status === RunStatus::Completed) {
+            $this->watermark->commitFor($definition, $file);
+        }
     }
 
     private function failureSummary(SyncRun $run): ?string
@@ -168,6 +190,31 @@ final readonly class FinalizeRun
             }
         }
 
-        return json_encode($messages, JSON_THROW_ON_ERROR);
+        return $this->encodeSummary($messages);
+    }
+
+    /**
+     * Keeps the most frequent errors when all of them do not fit the column.
+     *
+     * @param  array<string, int>  $messages
+     */
+    private function encodeSummary(array $messages): string
+    {
+        $summary = json_encode($messages, JSON_THROW_ON_ERROR);
+
+        if (strlen($summary) <= ErrorText::MAX_BYTES) {
+            return $summary;
+        }
+
+        arsort($messages);
+        $kept = array_slice($messages, 0, 500, preserve_keys: true);
+
+        do {
+            array_pop($kept);
+            $omitted = array_sum($messages) - array_sum($kept);
+            $summary = json_encode([...$kept, 'Other errors' => $omitted], JSON_THROW_ON_ERROR);
+        } while (strlen($summary) > ErrorText::MAX_BYTES);
+
+        return $summary;
     }
 }

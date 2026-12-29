@@ -5,6 +5,8 @@ declare(strict_types=1);
 use ByRcsc\LaravelDataSync\Enums\RunStatus;
 use ByRcsc\LaravelDataSync\Enums\WriteMode;
 use ByRcsc\LaravelDataSync\Enums\WriteStrategy;
+use ByRcsc\LaravelDataSync\Exceptions\AtomicRunRejectedException;
+use ByRcsc\LaravelDataSync\Exceptions\SchemaMismatchException;
 use ByRcsc\LaravelDataSync\Models\SyncRowFailure;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\SyncManager;
@@ -15,6 +17,7 @@ use ByRcsc\LaravelDataSync\Tests\Stubs\ChunkedProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\CompositeProduct;
 use ByRcsc\LaravelDataSync\Tests\Stubs\CompositeProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\CreateOnlyProductsSync;
+use ByRcsc\LaravelDataSync\Tests\Stubs\DirectoryProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\FailDuplicatesProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\FirstWinsProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\HookedProductsSync;
@@ -333,4 +336,36 @@ it('counts a bulk write to a soft-deleted record as an update', function (): voi
 
     expect($result->created)->toBe(0)
         ->and($result->updated)->toBe(1);
+});
+
+it('writes none of an atomic file when a row fails, and keeps the row failure', function (): void {
+    config()->set('data-sync.syncs', [AtomicProductsSync::class]);
+    Storage::disk('incoming')->put(
+        'atomic-products.csv',
+        "SKU,NAME,PRICE\nA-1,Alpha,1.00\nB-2,,2.00\n",
+    );
+
+    expect(fn () => app(SyncManager::class)->run('atomic-products'))
+        ->toThrow(AtomicRunRejectedException::class, '[1] of its rows failed');
+
+    $run = SyncRun::query()->sole();
+
+    expect(Product::query()->count())->toBe(0)
+        ->and($run->status)->toBe(RunStatus::Failed)
+        ->and($run->archive_path)->not->toBeNull()
+        ->and($run->rows_created)->toBe(0)
+        ->and($run->rows_failed)->toBe(1)
+        ->and($run->failures()->sole()->row_number)->toBe(3);
+});
+
+it('processes the files after one that fails, then reports the failure', function (): void {
+    config()->set('data-sync.syncs', [DirectoryProductsSync::class]);
+    Storage::disk('incoming')->put('inbox/a.csv', "SKU,PRICE\nA-1,1.00\n");
+    Storage::disk('incoming')->put('inbox/b.csv', "SKU,NAME,PRICE\nB-2,Beta,2.00\n");
+
+    expect(fn () => app(SyncManager::class)->run('directory-products'))
+        ->toThrow(SchemaMismatchException::class);
+
+    expect(Product::query()->pluck('sku')->all())->toBe(['B-2'])
+        ->and(SyncRun::query()->orderBy('id')->pluck('status')->all())->toBe([RunStatus::Failed, RunStatus::Completed]);
 });

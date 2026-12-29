@@ -12,13 +12,12 @@ use ByRcsc\LaravelDataSync\Events\SyncStarted;
 use ByRcsc\LaravelDataSync\Models\SyncFile;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\Support\WriteStrategyResolver;
-use Illuminate\Contracts\Events\Dispatcher;
 
 final readonly class StartRun
 {
     public function __construct(
         private WriteStrategyResolver $writeStrategy,
-        private Dispatcher $events,
+        private DispatchRunEvent $dispatchEvent,
     ) {}
 
     public function createPending(
@@ -54,7 +53,7 @@ final readonly class StartRun
             $file->forceFill(['status' => SyncFileStatus::Processing])->save();
         }
 
-        $this->events->dispatch(new SyncStarted($run->fresh() ?? $run));
+        ($this->dispatchEvent)(new SyncStarted($run->fresh() ?? $run));
 
         return $run;
     }

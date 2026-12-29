@@ -31,22 +31,24 @@ final class RunCommand extends Command
             return self::SUCCESS;
         }
 
-        try {
-            foreach ($names as $definition) {
-                $this->components->info("Running [{$definition}]...");
+        $exitCode = self::SUCCESS;
+
+        foreach ($names as $definition) {
+            $this->components->info("Running [{$definition}]...");
+
+            try {
                 $dryRun = (bool) $this->option('dry-run');
                 $report = $dryRun || $this->option('now')
                     ? $manager->run($definition, (bool) $this->option('force'), $dryRun)
                     : $manager->queue($definition, (bool) $this->option('force'));
                 $this->render($report, $dryRun);
+            } catch (Throwable $exception) {
+                $this->components->error($exception->getMessage());
+                $exitCode = self::FAILURE;
             }
-        } catch (Throwable $exception) {
-            $this->components->error($exception->getMessage());
-
-            return self::FAILURE;
         }
 
-        return self::SUCCESS;
+        return $exitCode;
     }
 
     private function render(RunReport $report, bool $dryRun): void

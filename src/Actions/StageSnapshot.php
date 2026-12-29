@@ -44,11 +44,12 @@ final class StageSnapshot
         Closure $fetch,
         Closure $failed,
         bool $force = false,
+        bool $dryRun = false,
     ): DiscoveryResult {
         // The same lock file discovery takes, so a scheduled fetch that overlaps
         // a running one is a recorded no-op rather than a duplicate snapshot.
         $lock = $this->cache->lock("data-sync:discover:{$definition->name()}", $definition->lockTimeout());
-        $result = $lock->get(fn (): DiscoveryResult => $this->stage($definition, $fetch, $failed, $force));
+        $result = $lock->get(fn (): DiscoveryResult => $this->stage($definition, $fetch, $failed, $force, $dryRun));
 
         if (! $result instanceof DiscoveryResult) {
             return new DiscoveryResult([], 0, 0, true);
@@ -66,6 +67,7 @@ final class StageSnapshot
         Closure $fetch,
         Closure $failed,
         bool $force,
+        bool $dryRun,
     ): DiscoveryResult {
         $staging = $this->filesystems->disk(StagingArea::disk());
         $filename = $definition->name().'-'.now()->format('Ymd-His').'.ndjson';
@@ -84,7 +86,7 @@ final class StageSnapshot
             // Whatever records did arrive are still the truthful record of what
             // the source returned, so they are preserved rather than discarded.
             $this->store($staging, $temporaryPath, $snapshot);
-            $this->reportFailure($definition, $staging, $temporaryPath, $filename, $exception);
+            $this->reportFailure($definition, $staging, $temporaryPath, $filename, $exception, $dryRun);
 
             throw $failed($exception);
         }
@@ -100,14 +102,16 @@ final class StageSnapshot
         // advances through the same completed-run rule as any other fetch.
         $empty = $staging->size($path) === 0;
 
-        if (! $force && ! $empty && $this->recordFile->findCompleted($definition->name(), $checksum) instanceof SyncFile) {
+        $completed = $this->recordFile->findCompleted($definition->name(), $checksum);
+
+        if (! $force && ! $empty && $completed instanceof SyncFile && ! $this->recordFile->replacedSince($completed)) {
             $staging->delete($path);
 
             return new DiscoveryResult([], 1, 0);
         }
 
         return new DiscoveryResult(
-            [$this->record($definition->name(), $checksum, $filename, $staging, $pending)],
+            [$this->record($definition->name(), $checksum, $filename, $staging, $dryRun, $pending)],
             0,
             0,
         );
@@ -153,11 +157,12 @@ final class StageSnapshot
         string $temporaryPath,
         string $filename,
         Throwable $exception,
+        bool $dryRun,
     ): void {
         try {
             $checksum = $this->stageFile->finalize($staging, $temporaryPath, $definition->name(), $filename);
-            $file = $this->record($definition->name(), $checksum, $filename, $staging);
-            $run = $this->startRun->start($definition, $file);
+            $file = $this->record($definition->name(), $checksum, $filename, $staging, $dryRun);
+            $run = $this->startRun->start($definition, $file, dryRun: $dryRun);
 
             $this->finalizeRun->fail($definition, $file, $run, $exception);
         } catch (Throwable) {
@@ -171,6 +176,7 @@ final class StageSnapshot
         string $checksum,
         string $filename,
         Filesystem $staging,
+        bool $dryRun,
         mixed $pendingWatermark = null,
     ): SyncFile {
         $path = StagingArea::pathFor($definition, $checksum, $filename);
@@ -184,6 +190,6 @@ final class StageSnapshot
             'pending_watermark' => $pendingWatermark,
             'first_seen_at' => now(),
             'last_processed_at' => null,
-        ]);
+        ], $dryRun);
     }
 }

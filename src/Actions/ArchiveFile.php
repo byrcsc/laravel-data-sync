@@ -6,9 +6,11 @@ namespace ByRcsc\LaravelDataSync\Actions;
 
 use ByRcsc\LaravelDataSync\Contracts\ChecksumVerifier;
 use ByRcsc\LaravelDataSync\Definitions\Definition;
+use ByRcsc\LaravelDataSync\Enums\RunStatus;
 use ByRcsc\LaravelDataSync\Models\SyncFile;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\Support\ArchiveArea;
+use ByRcsc\LaravelDataSync\Support\ErrorText;
 use ByRcsc\LaravelDataSync\Support\FailedArea;
 use ByRcsc\LaravelDataSync\Support\Filename;
 use ByRcsc\LaravelDataSync\Support\SourceDisk;
@@ -95,8 +97,21 @@ final readonly class ArchiveFile
         return $failedPath;
     }
 
-    public function discardStaged(Definition $definition, SyncFile $file): void
+    /**
+     * Deletes the staged copy unless a run other than $except still has to read it.
+     */
+    public function discardStaged(Definition $definition, SyncFile $file, ?SyncRun $except = null): void
     {
+        $waiting = SyncRun::query()
+            ->where('sync_file_id', $file->getKey())
+            ->whereKeyNot($except?->getKey())
+            ->whereIn('status', [RunStatus::Pending, RunStatus::Running])
+            ->exists();
+
+        if ($waiting) {
+            return;
+        }
+
         $this->stagingDisk()->delete(StagingArea::pathFor(
             $definition->name(),
             (string) $file->checksum,
@@ -121,6 +136,18 @@ final readonly class ArchiveFile
             $sourceDisk = $this->sourceDisks->for($source);
             $sourcePath = (string) $file->path;
             $filename = "{$file->checksum}-".Filename::safe((string) $file->filename);
+
+            if (! $sourceDisk->exists($sourcePath)) {
+                $onlyDeletes = $source->copyPath() === null && $source->movePath() === null;
+
+                return $onlyDeletes ? [] : ["Source file [{$sourcePath}] was already gone when the run finished."];
+            }
+
+            // The sender may have replaced the file since it was staged, and the
+            // new contents have not been processed.
+            if ($this->checksum->for($sourceDisk, $sourcePath) !== $file->checksum) {
+                return ["Source file [{$sourcePath}] changed after it was read, so it was left in place."];
+            }
 
             if ($source->copyPath() !== null) {
                 $destination = $this->destination(
@@ -147,7 +174,7 @@ final readonly class ArchiveFile
                 throw new RuntimeException("Unable to delete source file [{$sourcePath}].");
             }
         } catch (Throwable $exception) {
-            return [$exception->getMessage()];
+            return [ErrorText::for($exception)];
         }
 
         return [];

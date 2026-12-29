@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace ByRcsc\LaravelDataSync\Jobs;
 
+use ByRcsc\LaravelDataSync\Actions\FailAbandonedRun;
 use ByRcsc\LaravelDataSync\Actions\FinalizeRun;
 use ByRcsc\LaravelDataSync\Actions\PlanFile;
 use ByRcsc\LaravelDataSync\Actions\ProcessFile;
 use ByRcsc\LaravelDataSync\Actions\StartRun;
 use ByRcsc\LaravelDataSync\Definitions\SyncDefinition;
+use ByRcsc\LaravelDataSync\Enums\RunStatus;
+use ByRcsc\LaravelDataSync\Enums\SyncFileStatus;
+use ByRcsc\LaravelDataSync\Models\SyncFile;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\Support\QueueOptions;
 use ByRcsc\LaravelDataSync\SyncManager;
@@ -28,6 +32,12 @@ final class ProcessFileJob implements ShouldQueue
     use InteractsWithQueue;
     use Queueable;
     use SerializesModels;
+
+    /**
+     * A failed run is retried with `sync:retry`, which restores the staged file.
+     * A second attempt by the worker would find that file already moved.
+     */
+    public int $tries = 1;
 
     public function __construct(
         public readonly int $runId,
@@ -49,15 +59,22 @@ final class ProcessFileJob implements ShouldQueue
             throw new RuntimeException("Run [{$run->ulid}] is not a row sync.");
         }
 
+        $processedBy = $this->processedWhileQueued($run, $file);
+
+        if ($processedBy instanceof SyncRun) {
+            $finalizeRun->supersede($run, $processedBy);
+
+            return;
+        }
+
         if ($definition->atomic()) {
             $processFile($definition, $file, $run);
 
             return;
         }
 
-        $startRun->start($definition, $file, $run);
-
         try {
+            $startRun->start($definition, $file, $run);
             $plan = $planFile($definition, $file);
             $run->forceFill(['unmapped_columns' => $plan->unmappedColumns])->save();
 
@@ -73,7 +90,7 @@ final class ProcessFileJob implements ShouldQueue
                 $job = new ProcessChunkJob(
                     runId: $run->id,
                     unmappedColumns: $plan->unmappedColumns,
-                    keptRows: $plan->keptRows,
+                    keptRows: $chunk['keptRows'],
                     offset: $chunk['offset'],
                     limit: $chunk['limit'],
                 );
@@ -96,7 +113,15 @@ final class ProcessFileJob implements ShouldQueue
                     $freshDefinition = app(SyncManager::class)
                         ->definition((string) $freshRun->definition);
 
-                    app(FinalizeRun::class)->complete($freshDefinition, $freshFile, $freshRun);
+                    // Laravel reports an exception from this callback and drops
+                    // it, so the run has to be ended here.
+                    try {
+                        app(FinalizeRun::class)->complete($freshDefinition, $freshFile, $freshRun);
+                    } catch (Throwable $exception) {
+                        app(FinalizeRun::class)->fail($freshDefinition, $freshFile, $freshRun, $exception);
+
+                        throw $exception;
+                    }
                 })
                 ->catch(static function (Batch $batch, Throwable $exception) use ($runId): void {
                     $freshRun = SyncRun::query()->whereKey($runId)->firstOrFail();
@@ -152,5 +177,29 @@ final class ProcessFileJob implements ShouldQueue
 
             throw $exception;
         }
+    }
+
+    public function failed(?Throwable $exception): void
+    {
+        app(FailAbandonedRun::class)($this->runId, $exception);
+    }
+
+    /**
+     * Discovery queues a file again when it runs before the worker does. The run
+     * that finished first has already done this one's work.
+     */
+    private function processedWhileQueued(SyncRun $run, SyncFile $file): ?SyncRun
+    {
+        if ($file->status !== SyncFileStatus::Completed) {
+            return null;
+        }
+
+        return $file->runs()
+            ->whereKeyNot($run->getKey())
+            ->where('dry_run', false)
+            ->where('status', RunStatus::Completed)
+            ->where('finished_at', '>', $run->created_at)
+            ->latest('id')
+            ->first();
     }
 }

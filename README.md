@@ -466,15 +466,23 @@ command, so with many sources call `$event->runInBackground()` in
 ## Important behavior
 
 - File identity is the SHA-256 checksum of the contents. Renaming a file does not
-  make it new; changing one byte does.
+  make it new; changing one byte does. Contents that change and then change back
+  are processed again. A file whose path, size, and modified time all match a
+  completed one is taken as unchanged without reading it, so use `--force` for an
+  edit that keeps all three.
 - Only a successful run blocks reprocessing. A failed checksum is retried on the
   next run without `--force`.
+- `deleteOriginal()`, `moveTo()`, and `copyTo()` act only on the contents that were
+  processed. A file replaced since it was read stays in place with a warning on the
+  run, and the next run picks it up.
 - Chunks commit independently. Only `atomic()` gives a file all-or-nothing
-  semantics, at the cost of parallelism.
+  semantics, at the cost of parallelism. One failed row fails an atomic run and
+  rolls back the whole file; the row failures are kept.
 - Model events fire only with the Eloquent write strategy, which a definition
   opts into by declaring `beforeSave()` or `afterSave()`.
 - Package events are dispatched synchronously and never implement `ShouldQueue`.
-  Queue your listeners.
+  Queue your listeners. A listener that throws is reported to the exception
+  handler and does not change the run.
 - Multi-server deployments need a shared staging disk. A local staging disk is a
   single-machine configuration.
 - `--dry-run` skips `prepare()`, so its counts are a preview and not a guarantee.
@@ -487,6 +495,14 @@ command, so with many sources call `$event->runInBackground()` in
   rejects for its values. `maxErrors()` is the only limit on how many. Any other
   exception, such as one from `beforeSave()` or `afterSave()` or a lost connection,
   fails the run.
+- One failed file or definition does not stop the ones after it. `sync:run` still
+  exits with a failure.
+- A queued file job runs once. When it fails, use `sync:retry` rather than the
+  worker's `--tries`.
+- `sync:retry --failed-rows` writes the rows as they were captured. When a newer
+  file has run since, it warns that a replayed row may have replaced a newer value.
+- Stored database errors leave out the SQL and the row's values. Messages from your
+  own exceptions and validation rules are stored as they are.
 - An API or database definition's watermark advances only when a run lands in
   `completed`. A failed or partially failed run leaves it alone, so the next
   fetch reads the same window again. A fetch that returns no records is still a
@@ -525,7 +541,10 @@ public function handle(SyncCompleted $event): void
 ```
 
 Those calls are the host application's own HTTP traffic. They are not recorded
-in `sync_runs`, and a failure in one does not fail the run that triggered it.
+in `sync_runs`. Laravel's HTTP client returns an error response without throwing,
+so a rejected call does not fail the run. A connection error does throw: from
+`afterSave()` it fails the run and rolls back the chunk, and from a listener it is
+only reported.
 
 ## Out of scope
 

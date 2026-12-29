@@ -3,10 +3,12 @@
 declare(strict_types=1);
 
 use ByRcsc\LaravelDataSync\Enums\RunStatus;
+use ByRcsc\LaravelDataSync\Enums\SyncFileStatus;
 use ByRcsc\LaravelDataSync\Jobs\ProcessFileJob;
 use ByRcsc\LaravelDataSync\Models\SyncFile;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\Tests\Stubs\AtomicProductsSync;
+use ByRcsc\LaravelDataSync\Tests\Stubs\MaxErrorsProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\Product;
 use ByRcsc\LaravelDataSync\Tests\Stubs\RetryProductsSync;
 use Illuminate\Database\Schema\Blueprint;
@@ -235,4 +237,88 @@ it('applies duplicate policy when failed payloads converge on one identity', fun
     expect($retry->rows_created)->toBe(1)
         ->and($retry->rows_skipped)->toBe(1)
         ->and(Product::query()->sole()->name)->toBe('Second');
+});
+
+it('leaves the ledger file as it was when a failed-row retry crashes', function (SyncFileStatus $status): void {
+    config()->set('data-sync.syncs', [RetryProductsSync::class]);
+    Storage::disk('incoming')->put(
+        'retry-products.csv',
+        "SKU,NAME,PRICE\nA-1,,1.00\n",
+    );
+    $this->artisan('sync:run', ['name' => 'retry-products', '--now' => true])
+        ->assertSuccessful();
+    $original = SyncRun::query()->sole();
+    $original->file()->update(['status' => $status]);
+    RetryProductsSync::$requireName = false;
+    Schema::drop('products');
+
+    $this->artisan('sync:retry', [
+        'run' => $original->ulid,
+        '--failed-rows' => true,
+    ])->assertFailed();
+
+    expect(SyncRun::query()->latest('id')->firstOrFail()->status)->toBe(RunStatus::Failed)
+        ->and($original->file()->firstOrFail()->status)->toBe($status);
+})->with([SyncFileStatus::Completed, SyncFileStatus::Failed]);
+
+it('leaves a file eligible when the retried run never read all of it', function (): void {
+    config()->set('data-sync.syncs', [MaxErrorsProductsSync::class]);
+    Storage::disk('incoming')->put(
+        'max-errors-products.csv',
+        "SKU,NAME,PRICE\nA-1,,1.00\nB-2,Beta,2.00\nC-3,Gamma,3.00\n",
+    );
+    $this->artisan('sync:run', ['name' => 'max-errors-products', '--now' => true])->assertFailed();
+    $stopped = SyncRun::query()->sole();
+    $stopped->failures()->sole()->forceFill(['payload' => ['SKU' => 'A-1', 'NAME' => 'Alpha', 'PRICE' => '1.00']])->save();
+
+    $this->artisan('sync:retry', ['run' => $stopped->ulid, '--failed-rows' => true])->assertSuccessful();
+
+    expect(Product::query()->pluck('sku')->all())->toBe(['A-1'])
+        ->and($stopped->file()->sole()->status)->toBe(SyncFileStatus::Failed);
+
+    // A retry of that retry says no more about the unread rows.
+    $retry = SyncRun::query()->latest('id')->firstOrFail();
+    $retry->failures()->create(['row_number' => 2, 'payload' => ['SKU' => 'A-1', 'NAME' => 'Alpha', 'PRICE' => '1.00'], 'errors' => []]);
+    $retry->forceFill(['status' => RunStatus::CompletedWithErrors])->save();
+    $this->artisan('sync:retry', ['run' => $retry->ulid, '--failed-rows' => true])->assertSuccessful();
+
+    expect($stopped->file()->sole()->status)->toBe(SyncFileStatus::Failed);
+});
+
+it('refuses to replay failed rows on their own when nothing else was written', function (bool $dryRun, string $message): void {
+    RetryProductsSync::$atomic = ! $dryRun;
+    config()->set('data-sync.syncs', [RetryProductsSync::class]);
+    Storage::disk('incoming')->put(
+        'retry-products.csv',
+        "SKU,NAME,PRICE\nA-1,,1.00\nB-2,Beta,2.00\n",
+    );
+    $this->artisan('sync:run', ['name' => 'retry-products', '--now' => true, '--dry-run' => $dryRun]);
+    $original = SyncRun::query()->sole();
+    $status = $original->file()->sole()->status;
+    RetryProductsSync::$requireName = false;
+
+    $this->artisan('sync:retry', ['run' => $original->ulid, '--failed-rows' => true])
+        ->expectsOutputToContain($message)
+        ->assertFailed();
+
+    expect(Product::query()->count())->toBe(0)
+        ->and(SyncRun::query()->count())->toBe(1)
+        ->and($original->file()->sole()->status)->toBe($status);
+})->with([
+    'a dry run' => [true, 'was a dry run'],
+    'an atomic run' => [false, 'is atomic'],
+]);
+
+it('warns when a replayed row may have replaced a newer value', function (): void {
+    config()->set('data-sync.syncs', [RetryProductsSync::class]);
+    Storage::disk('incoming')->put('retry-products.csv', "SKU,NAME,PRICE\nA-1,,1.00\n");
+    $this->artisan('sync:run', ['name' => 'retry-products', '--now' => true])->assertSuccessful();
+    $original = SyncRun::query()->sole();
+    Storage::disk('incoming')->put('retry-products.csv', "SKU,NAME,PRICE\nA-1,Newer,20.00\n");
+    $this->artisan('sync:run', ['name' => 'retry-products', '--now' => true])->assertSuccessful();
+    RetryProductsSync::$requireName = false;
+
+    $this->artisan('sync:retry', ['run' => $original->ulid, '--failed-rows' => true])
+        ->expectsOutputToContain('Newer data has run since')
+        ->assertSuccessful();
 });

@@ -46,6 +46,10 @@ final class RetryCommand extends Command
                 $run = $retryFailedRows($definition, $original);
                 $this->components->info("Retry run [{$run->ulid}] finished with status [{$run->status->value}].");
 
+                foreach ($run->warnings ?? [] as $warning) {
+                    $this->components->warn($warning);
+                }
+
                 return self::SUCCESS;
             }
 

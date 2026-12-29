@@ -134,7 +134,7 @@ it('records a completed run for every quiet fetch and advances the watermark', f
         ->and(app(TrackWatermark::class)->current('api-products'))->toBe('third-window');
 });
 
-it('holds the watermark when the ledger skips a repeated snapshot', function (): void {
+it('lands a value that changed back, and holds the watermark for a repeated snapshot', function (): void {
     $confirmed = [['SKU' => 'A-1', 'NAME' => 'Confirmed', 'PRICE' => '1.00']];
 
     fakeFeed($confirmed, watermark: 'first-window');
@@ -142,13 +142,18 @@ it('holds the watermark when the ledger skips a repeated snapshot', function ():
     fakeFeed([['SKU' => 'A-1', 'NAME' => 'Cancelled', 'PRICE' => '1.00']], watermark: 'second-window');
     app(SyncManager::class)->run('api-products');
 
-    // The ledger skips these bytes because the first run completed them, so
-    // the change back to Confirmed has not landed. Moving the watermark past this
-    // window would lose that change.
+    // The first run completed these bytes, but the model has held Cancelled since.
     fakeFeed($confirmed, watermark: 'third-window');
     app(SyncManager::class)->run('api-products');
 
-    expect(app(TrackWatermark::class)->current('api-products'))->toBe('second-window');
+    expect(Product::query()->sole()->name)->toBe('Confirmed')
+        ->and(app(TrackWatermark::class)->current('api-products'))->toBe('third-window');
+
+    fakeFeed($confirmed, watermark: 'fourth-window');
+    $repeat = app(SyncManager::class)->run('api-products');
+
+    expect($repeat->skipped)->toBe(1)
+        ->and(app(TrackWatermark::class)->current('api-products'))->toBe('third-window');
 });
 
 it('fetches during a dry run without writing, marking, or advancing', function (): void {

@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use ByRcsc\LaravelDataSync\Actions\RetryFailedRows;
 use ByRcsc\LaravelDataSync\Actions\TrackWatermark;
 use ByRcsc\LaravelDataSync\Enums\RunStatus;
 use ByRcsc\LaravelDataSync\Events\SyncFailed;
@@ -9,6 +10,7 @@ use ByRcsc\LaravelDataSync\Exceptions\DataSyncException;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\SyncManager;
 use ByRcsc\LaravelDataSync\Tests\Stubs\ApiProductsSync;
+use ByRcsc\LaravelDataSync\Tests\Stubs\Product;
 use ByRcsc\LaravelDataSync\Tests\Stubs\TimestampDatabaseProductsSync;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Event;
@@ -163,4 +165,53 @@ it('moves the watermark only when a run completes', function (string $source): v
 
     expect($fixed->status)->toBe(RunStatus::Completed)
         ->and(app(TrackWatermark::class)->current($source))->not->toBeNull();
+})->with('snapshot sources');
+
+it('reads the same window again after a failed-row retry still has failures', function (string $source): void {
+    $broken = products();
+    $broken[1]['NAME'] = null;
+
+    serve($source, $broken);
+    $partial = app(SyncManager::class)->run($source)->runs[0]->run;
+    $retry = app(RetryFailedRows::class)(app(SyncManager::class)->definition($source), $partial);
+
+    expect($retry->status)->toBe(RunStatus::CompletedWithErrors);
+
+    serve($source, $broken);
+
+    expect(app(SyncManager::class)->run($source)->discovered)->toBe(1);
+})->with('snapshot sources');
+
+it('moves the watermark when a failed-row retry lands the rest of the window', function (string $source): void {
+    $broken = products();
+    $broken[1]['NAME'] = null;
+
+    serve($source, $broken);
+    $partial = app(SyncManager::class)->run($source)->runs[0]->run;
+    $partial->failures()->sole()->forceFill(['payload' => products()[1]])->save();
+    $retry = app(RetryFailedRows::class)(app(SyncManager::class)->definition($source), $partial);
+
+    expect($retry->status)->toBe(RunStatus::Completed)
+        ->and(app(TrackWatermark::class)->current($source))->not->toBeNull();
+})->with('snapshot sources');
+
+it('processes a snapshot again after the source changed and changed back', function (string $source): void {
+    $changed = products();
+    $changed[0]['NAME'] = 'Changed';
+
+    foreach ([products(), $changed, products()] as $served) {
+        serve($source, $served);
+        app(SyncManager::class)->run($source);
+    }
+
+    expect(Product::query()->where('sku', 'A-1')->value('name'))->toBe('Alpha');
+})->with('snapshot sources');
+
+it('keeps no failed copy when a dry-run fetch fails', function (string $source): void {
+    breakSource($source);
+
+    expect(fn () => app(SyncManager::class)->run($source, dryRun: true))->toThrow(DataSyncException::class);
+
+    expect(SyncRun::query()->sole()->dry_run)->toBeTrue()
+        ->and(Storage::disk('failed')->allFiles())->toBe([]);
 })->with('snapshot sources');

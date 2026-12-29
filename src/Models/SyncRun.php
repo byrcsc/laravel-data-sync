@@ -7,6 +7,7 @@ namespace ByRcsc\LaravelDataSync\Models;
 use ByRcsc\LaravelDataSync\Enums\RunStatus;
 use ByRcsc\LaravelDataSync\Enums\WriteStrategy;
 use ByRcsc\LaravelDataSync\Support\TableNames;
+use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -30,6 +31,7 @@ use Illuminate\Support\Str;
  * @property string|null $error_summary
  * @property list<string>|null $warnings
  * @property string|null $archive_path
+ * @property CarbonInterface|null $created_at
  */
 final class SyncRun extends Model
 {

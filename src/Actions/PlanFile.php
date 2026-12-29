@@ -36,10 +36,10 @@ final readonly class PlanFile
             $this->readStagedFile->header($definition, $file),
         );
         $keptRowByIdentity = [];
-        $rowsTotal = 0;
+        $rowNumbers = [];
 
         foreach ($this->readStagedFile->rows($definition, $file) as $rowNumber => $raw) {
-            $rowsTotal++;
+            $rowNumbers[] = $rowNumber;
             $row = $this->mapRow->toChunkRow($definition, $rowNumber, $raw, $unmappedColumns, prepare: $prepare);
             $identity = $this->identity($definition, $row->mapped);
 
@@ -71,11 +71,13 @@ final readonly class PlanFile
             }
         }
 
+        $keptRows = array_fill_keys(array_values($keptRowByIdentity), true);
+
         return new FilePlan(
             unmappedColumns: $unmappedColumns,
-            keptRows: array_fill_keys(array_values($keptRowByIdentity), true),
-            chunks: $this->chunks($definition, $rowsTotal),
-            rowsTotal: $rowsTotal,
+            keptRows: $keptRows,
+            chunks: $this->chunks($definition, $rowNumbers, $keptRows),
+            rowsTotal: count($rowNumbers),
         );
     }
 
@@ -96,18 +98,25 @@ final readonly class PlanFile
     }
 
     /**
-     * @return list<array{offset: int, limit: int}>
+     * Each chunk carries the kept rows of its own range only, because its job
+     * serializes them into the queue payload.
+     *
+     * @param  list<int>  $rowNumbers
+     * @param  array<int, true>  $keptRows
+     * @return list<array{offset: int, limit: int, keptRows: array<int, true>}>
      */
-    private function chunks(SyncDefinition $definition, int $rowsTotal): array
+    private function chunks(SyncDefinition $definition, array $rowNumbers, array $keptRows): array
     {
-        $size = ChunkSize::for($definition);
         $chunks = [];
+        $offset = 0;
 
-        for ($offset = 0; $offset < $rowsTotal; $offset += $size) {
+        foreach (array_chunk($rowNumbers, ChunkSize::for($definition)) as $numbers) {
             $chunks[] = [
                 'offset' => $offset,
-                'limit' => min($size, $rowsTotal - $offset),
+                'limit' => count($numbers),
+                'keptRows' => array_intersect_key($keptRows, array_fill_keys($numbers, true)),
             ];
+            $offset += count($numbers);
         }
 
         return $chunks;

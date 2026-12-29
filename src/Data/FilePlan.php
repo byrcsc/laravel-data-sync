@@ -9,7 +9,7 @@ final readonly class FilePlan
     /**
      * @param  list<string|int>  $unmappedColumns
      * @param  array<int, true>  $keptRows  row numbers that won duplicate resolution
-     * @param  list<array{offset: int, limit: int}>  $chunks
+     * @param  list<array{offset: int, limit: int, keptRows: array<int, true>}>  $chunks
      */
     public function __construct(
         public array $unmappedColumns,

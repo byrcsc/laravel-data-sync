@@ -12,6 +12,7 @@ use ByRcsc\LaravelDataSync\Support\SourceDisk;
 use ByRcsc\LaravelDataSync\Support\StagingArea;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Contracts\Filesystem\Filesystem;
+use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Filesystem\FilesystemManager;
 use Illuminate\Support\Carbon;
 use Throwable;
@@ -24,12 +25,13 @@ final class DiscoverFiles
         private readonly SourceDisk $sourceDisks,
         private readonly StageFile $stageFile,
         private readonly RecordSyncFile $recordFile,
+        private readonly ArchiveFile $archiveFile,
     ) {}
 
-    public function __invoke(Definition $definition, bool $force = false): DiscoveryResult
+    public function __invoke(Definition $definition, bool $force = false, bool $dryRun = false): DiscoveryResult
     {
         $lock = $this->cache->lock("data-sync:discover:{$definition->name()}", 300);
-        $result = $lock->get(fn (): DiscoveryResult => $this->discover($definition, $force));
+        $result = $lock->get(fn (): DiscoveryResult => $this->discover($definition, $force, $dryRun));
 
         if (! $result instanceof DiscoveryResult) {
             return new DiscoveryResult([], 0, 0, true);
@@ -38,7 +40,7 @@ final class DiscoverFiles
         return $result;
     }
 
-    private function discover(Definition $definition, bool $force): DiscoveryResult
+    private function discover(Definition $definition, bool $force, bool $dryRun): DiscoveryResult
     {
         $source = $definition->source();
         $sourceDisk = $this->sourceDisks->for($source);
@@ -74,8 +76,8 @@ final class DiscoverFiles
 
             $completed = $this->recordFile->findCompleted($definition->name(), $checksum);
 
-            if (! $force && $completed instanceof SyncFile) {
-                $staging->delete(StagingArea::pathFor($definition->name(), $checksum, $filename));
+            if (! $force && $completed instanceof SyncFile && ! $this->recordFile->replacedSince($completed, $path)) {
+                $this->archiveFile->discardStaged($definition, $completed->forceFill(['filename' => $filename]));
                 $skipped++;
 
                 continue;
@@ -88,6 +90,7 @@ final class DiscoverFiles
                 $filename,
                 $size,
                 $mtime,
+                $dryRun,
             );
         }
 
@@ -106,18 +109,30 @@ final class DiscoverFiles
     {
         try {
             $files = $sourceDisk->allFiles($path);
-
-            if ($files !== []) {
-                return array_values($files);
+        } catch (Throwable $exception) {
+            // Some disks refuse to list a path that names a single file.
+            if ($path !== '' && $this->isFile($sourceDisk, $path)) {
+                return [$path];
             }
-        } catch (Throwable) {
+
+            throw $exception;
         }
 
-        if ($path !== '' && $sourceDisk->exists($path)) {
+        if ($files === [] && $path !== '' && $this->isFile($sourceDisk, $path)) {
             return [$path];
         }
 
-        return [];
+        return $files;
+    }
+
+    /**
+     * exists() is also true for a directory, which an empty source is.
+     */
+    private function isFile(Filesystem $disk, string $path): bool
+    {
+        return $disk instanceof FilesystemAdapter
+            ? $disk->fileExists($path)
+            : $disk->exists($path);
     }
 
     private function isTooYoung(int $mtime, int $minimumAgeSeconds): bool
@@ -135,13 +150,16 @@ final class DiscoverFiles
         int $size,
         int $mtime,
     ): bool {
-        return SyncFile::query()
+        $file = SyncFile::query()
             ->where('definition', $definition)
             ->where('path', $path)
             ->where('size', $size)
             ->where('mtime', $mtime)
             ->where('status', SyncFileStatus::Completed->value)
-            ->exists();
+            ->latest('id')
+            ->first();
+
+        return $file instanceof SyncFile && ! $this->recordFile->replacedSince($file, $path);
     }
 
     private function record(
@@ -151,6 +169,7 @@ final class DiscoverFiles
         string $filename,
         int $size,
         int $mtime,
+        bool $dryRun,
     ): SyncFile {
         return ($this->recordFile)($definition, $checksum, [
             'path' => $path,
@@ -160,6 +179,6 @@ final class DiscoverFiles
             'status' => SyncFileStatus::Pending,
             'first_seen_at' => now(),
             'last_processed_at' => null,
-        ]);
+        ], $dryRun);
     }
 }

@@ -14,9 +14,10 @@ use ByRcsc\LaravelDataSync\Enums\WriteStrategy;
 use ByRcsc\LaravelDataSync\Events\SyncCompleted;
 use ByRcsc\LaravelDataSync\Events\SyncFailed;
 use ByRcsc\LaravelDataSync\Exceptions\DuplicateRowException;
+use ByRcsc\LaravelDataSync\Models\SyncFile;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
+use ByRcsc\LaravelDataSync\Support\ErrorText;
 use ByRcsc\LaravelDataSync\Support\RowIdentity;
-use Illuminate\Contracts\Events\Dispatcher;
 use RuntimeException;
 use Throwable;
 
@@ -26,11 +27,21 @@ final readonly class RetryFailedRows
         private MapRow $mapRow,
         private ProcessChunk $processChunk,
         private StartRun $startRun,
-        private Dispatcher $events,
+        private FinalizeRun $finalizeRun,
+        private RecordSyncFile $recordFile,
+        private DispatchRunEvent $dispatchEvent,
     ) {}
 
     public function __invoke(SyncDefinition $definition, SyncRun $original): SyncRun
     {
+        if ($original->dry_run) {
+            throw new RuntimeException("Run [{$original->ulid}] was a dry run, so none of its rows were written. Run the sync instead.");
+        }
+
+        if ($definition->atomic() && $original->status === RunStatus::Failed) {
+            throw new RuntimeException("Run [{$original->ulid}] is atomic and wrote none of its rows. Retry the whole file instead of its failed rows.");
+        }
+
         $failures = $original->failures()->orderBy('row_number')->get();
 
         if ($failures->isEmpty()) {
@@ -39,19 +50,23 @@ final readonly class RetryFailedRows
 
         if ($failures->contains(fn ($failure): bool => $failure->payload === null)) {
             throw new RuntimeException(
-                "Run [{$original->ulid}] has no captured payloads. Enable [data-sync.capture_failed_payloads] and do not call withoutFailedPayloadCapture() for this sync before the original run.",
+                "Run [{$original->ulid}] has failed rows without a captured payload. Enable [data-sync.capture_failed_payloads] and do not call withoutFailedPayloadCapture() for this sync before the original run, or retry the whole file instead.",
             );
         }
 
         $file = $original->file()->firstOrFail();
-        $run = $this->startRun->start($definition, $file);
-        $writeStrategy = $run->write_strategy;
-
-        if (! $writeStrategy instanceof WriteStrategy) {
-            throw new RuntimeException("Retry run [{$run->ulid}] has no row-sync write strategy.");
-        }
+        $previousFileStatus = $file->status;
+        $run = $this->startRun->createPending($definition, $file);
 
         try {
+            $this->startRun->start($definition, $file, $run);
+            $writeStrategy = $run->write_strategy;
+
+            if (! $writeStrategy instanceof WriteStrategy) {
+                throw new RuntimeException("Retry run [{$run->ulid}] has no row-sync write strategy.");
+            }
+
+            $replaced = $this->recordFile->replacedAfter($original);
             $rows = [];
 
             foreach ($failures as $failure) {
@@ -96,32 +111,39 @@ final readonly class RetryFailedRows
             $status = $result->failed > 0
                 ? RunStatus::CompletedWithErrors
                 : RunStatus::Completed;
-            $this->complete($run, $result, $status);
-            $file->forceFill([
-                'status' => SyncFileStatus::Completed,
-                'last_processed_at' => now(),
-            ])->save();
+            $this->complete($run, $original, $result, $status, $replaced);
+            $this->settleFile($definition, $file, $original, $status, $previousFileStatus, $replaced);
             $completed = $run->fresh() ?? $run;
-            $this->events->dispatch(new SyncCompleted($completed));
+            ($this->dispatchEvent)(new SyncCompleted($completed));
 
             return $completed;
         } catch (Throwable $exception) {
+            $file->forceFill(['status' => $previousFileStatus])->save();
             $run->forceFill([
                 'status' => RunStatus::Failed,
-                'error_summary' => $exception->getMessage(),
+                'error_summary' => ErrorText::for($exception),
                 'finished_at' => now(),
             ])->save();
             $failed = $run->fresh() ?? $run;
-            $this->events->dispatch(new SyncFailed($failed));
+            ($this->dispatchEvent)(new SyncFailed($failed));
 
             throw $exception;
         }
     }
 
-    private function complete(SyncRun $run, ChunkResult $result, RunStatus $status): void
-    {
+    private function complete(
+        SyncRun $run,
+        SyncRun $original,
+        ChunkResult $result,
+        RunStatus $status,
+        bool $replaced,
+    ): void {
         $run->forceFill([
             'status' => $status,
+            'archive_path' => $this->readWholeFile($original) ? $original->archive_path : null,
+            'warnings' => $replaced
+                ? ["Newer data has run since run [{$original->ulid}], so a replayed row may have replaced a newer value. Run the newest file again with --force if it did."]
+                : null,
             'rows_total' => $result->total,
             'rows_created' => $result->created,
             'rows_updated' => $result->updated,
@@ -129,6 +151,42 @@ final readonly class RetryFailedRows
             'rows_failed' => $result->failed,
             'finished_at' => now(),
         ])->save();
+    }
+
+    /**
+     * The retry settles the file only when the original run read all of it. A run
+     * that stopped part way never read the rows after that point, so the file
+     * keeps its status and the next run reads the whole of it.
+     */
+    private function settleFile(
+        SyncDefinition $definition,
+        SyncFile $file,
+        SyncRun $original,
+        RunStatus $status,
+        SyncFileStatus $previousStatus,
+        bool $replaced,
+    ): void {
+        if (! $this->readWholeFile($original)) {
+            $file->forceFill(['status' => $previousStatus])->save();
+
+            return;
+        }
+
+        if ($replaced) {
+            // A newer window may have moved the watermark past this one.
+            $file->forceFill(['pending_watermark' => null]);
+        }
+
+        $this->finalizeRun->settleFile($definition, $file, $status);
+    }
+
+    /**
+     * Only a run that got to the end of its file archives it. A retry of such a
+     * run carries the archive path on, so it can be retried in turn.
+     */
+    private function readWholeFile(SyncRun $run): bool
+    {
+        return $run->status === RunStatus::CompletedWithErrors && $run->archive_path !== null;
     }
 
     /**

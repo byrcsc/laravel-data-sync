@@ -2,13 +2,17 @@
 
 declare(strict_types=1);
 
+use ByRcsc\LaravelDataSync\Actions\ProcessFile;
 use ByRcsc\LaravelDataSync\Contracts\ChecksumVerifier;
 use ByRcsc\LaravelDataSync\Enums\RunStatus;
+use ByRcsc\LaravelDataSync\Models\SyncFile;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\SyncManager;
 use ByRcsc\LaravelDataSync\Tests\Stubs\DeleteSourceProductsSync;
+use ByRcsc\LaravelDataSync\Tests\Stubs\Product;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 
@@ -63,4 +67,22 @@ it('never deletes the source when archive verification fails', function (): void
     expect(Storage::disk('incoming')->exists('delete-source-products.csv'))->toBeTrue()
         ->and(Storage::disk('archive')->allFiles())->toBe([])
         ->and(SyncRun::query()->sole()->status)->toBe(RunStatus::Failed);
+});
+
+it('leaves a source file that was replaced while its run waited in the queue', function (): void {
+    Queue::fake();
+    $newer = "SKU,NAME,PRICE\nA-1,Newer,20.00\n";
+    Storage::disk('incoming')->put('delete-source-products.csv', "SKU,NAME,PRICE\nA-1,Older,1.00\n");
+    app(SyncManager::class)->queue('delete-source-products');
+    Storage::disk('incoming')->put('delete-source-products.csv', $newer);
+
+    app(ProcessFile::class)(new DeleteSourceProductsSync, SyncFile::query()->sole(), SyncRun::query()->sole());
+
+    expect(Storage::disk('incoming')->get('delete-source-products.csv'))->toBe($newer)
+        ->and(SyncRun::query()->sole()->warnings)->toHaveCount(1);
+
+    app(SyncManager::class)->run('delete-source-products');
+
+    expect(Product::query()->sole()->name)->toBe('Newer')
+        ->and(Storage::disk('incoming')->exists('delete-source-products.csv'))->toBeFalse();
 });
