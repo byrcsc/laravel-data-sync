@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-29
+
+A fix for retries of a file that was replaced at the source. It needs no code
+change and no migration. Upgrade from 2.2.0 if you retry failed rows.
+
+### Fixed
+
+- A retry of a replaced file no longer makes the next run process the current
+  file in full again. In 2.2.0 this happened after every such retry, and the
+  same applied to API and database snapshots.
+- `sync:retry --failed-rows` on the current file no longer warns about newer
+  data, or leaves the watermark where it was, because an older file was retried
+  in between.
+
 ## [2.2.0] - 2026-12-29
 
 Fixes for retries, dry runs, queued runs, and rejected rows. No definition
@@ -265,7 +279,8 @@ through to the audit trail.
   `workbench/README.md`. Development tooling only — it is excluded from the
   Composer dist archive and is not covered by CI.
 
-[Unreleased]: https://github.com/byrcsc/laravel-data-sync/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/byrcsc/laravel-data-sync/compare/v2.2.1...HEAD
+[2.2.1]: https://github.com/byrcsc/laravel-data-sync/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/byrcsc/laravel-data-sync/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/byrcsc/laravel-data-sync/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/byrcsc/laravel-data-sync/compare/v1.0.0...v2.0.0
