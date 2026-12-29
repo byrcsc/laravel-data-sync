@@ -1,0 +1,60 @@
+name: audit
+
+# Runs only when started by hand. Uncomment the triggers to turn it on.
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: '0 6 * * *'
+  # push:
+  #   branches: [main]
+  #   paths:
+  #     - 'composer.json'
+  #     - '.github/workflows/audit.yml'
+  # pull_request:
+  #   branches: [main]
+  #   paths:
+  #     - 'composer.json'
+  #     - '.github/workflows/audit.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        laravel: [13.*, 12.*]
+        include:
+          - laravel: 13.*
+            testbench: 11.*
+          - laravel: 12.*
+            testbench: 10.*
+
+    name: L${{ matrix.laravel }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          coverage: none
+
+      # Composer refuses to resolve a version with an advisory. Turning that off
+      # here lets the audit name the advisory instead.
+      - name: Resolve the newest allowed dependencies
+        run: |
+          composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
+          composer update --no-install --no-security-blocking --no-interaction
+
+      - name: Audit dependencies for known advisories
+        run: composer audit --locked --no-interaction
