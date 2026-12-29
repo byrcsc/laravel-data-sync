@@ -134,3 +134,15 @@ it('dry-runs the full report without writes, hooks, archive, or source cleanup',
         ->and(Storage::disk('archive')->allFiles())->toHaveCount(1)
         ->and(SyncRun::query()->count())->toBe(2);
 });
+
+it('records a failed row that is not valid UTF-8 without its payload', function (): void {
+    config()->set('data-sync.syncs', [ProductsSync::class]);
+    Storage::disk('incoming')->put('products.csv', "SKU,NAME,PRICE\nA-1,Caf\xE9,-1.00\nB-2,Beta,2.00\n");
+
+    app(SyncManager::class)->run('products');
+    $failure = SyncRowFailure::query()->sole();
+
+    expect($failure->payload)->toBeNull()
+        ->and($failure->errors)->toHaveKeys(['price', 'payload'])
+        ->and(Product::query()->pluck('sku')->all())->toBe(['B-2']);
+});

@@ -3,12 +3,14 @@
 declare(strict_types=1);
 
 use ByRcsc\LaravelDataSync\Enums\RunStatus;
+use ByRcsc\LaravelDataSync\Enums\WriteMode;
 use ByRcsc\LaravelDataSync\Enums\WriteStrategy;
 use ByRcsc\LaravelDataSync\Models\SyncRowFailure;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\SyncManager;
 use ByRcsc\LaravelDataSync\Tests\Stubs\AtomicProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\CaptureProductsSync;
+use ByRcsc\LaravelDataSync\Tests\Stubs\CatalogueProduct;
 use ByRcsc\LaravelDataSync\Tests\Stubs\ChunkedProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\CompositeProduct;
 use ByRcsc\LaravelDataSync\Tests\Stubs\CompositeProductsSync;
@@ -20,8 +22,11 @@ use ByRcsc\LaravelDataSync\Tests\Stubs\PreparedProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\Product;
 use ByRcsc\LaravelDataSync\Tests\Stubs\ProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\StrictProductsSync;
+use ByRcsc\LaravelDataSync\Tests\Stubs\UnvalidatedEloquentProductsSync;
+use ByRcsc\LaravelDataSync\Tests\Stubs\UnvalidatedProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\UpdateOnlyProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\ValidatorProductsSync;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
@@ -268,4 +273,64 @@ it('lets the chunk size override move the inline transaction boundary', function
     expect(fn () => app(SyncManager::class)->run('chunked-products'))
         ->toThrow(RuntimeException::class, 'Chunk hook exploded.');
     expect(Product::query()->count())->toBe(0);
+});
+
+it('records a row the database rejects as a failure and writes the rest', function (string $definition, WriteMode $mode): void {
+    UnvalidatedProductsSync::$model = Product::class;
+    UnvalidatedEloquentProductsSync::$model = Product::class;
+    UnvalidatedProductsSync::$writeMode = $mode;
+    config()->set('data-sync.syncs', [$definition]);
+    Storage::disk('incoming')->put('unvalidated.csv', "SKU,NAME\nA-1,Alpha\nB-2\nC-3,Gamma\n");
+
+    $result = app(SyncManager::class)->run((new $definition)->name())->runs[0];
+    $failure = SyncRowFailure::query()->sole();
+
+    expect($result->status)->toBe(RunStatus::CompletedWithErrors)
+        ->and($result->created)->toBe(2)
+        ->and($result->failed)->toBe(1)
+        ->and($failure->row_number)->toBe(3)
+        ->and($failure->errors['row'][0])->toContain('name')
+        ->and(Product::query()->orderBy('sku')->pluck('sku')->all())->toBe(['A-1', 'C-3']);
+})->with([
+    'bulk upsert' => [UnvalidatedProductsSync::class, WriteMode::Upsert],
+    'bulk create-only' => [UnvalidatedProductsSync::class, WriteMode::CreateOnly],
+    'eloquent' => [UnvalidatedEloquentProductsSync::class, WriteMode::Upsert],
+]);
+
+it('keeps unmapped columns of an existing record that has a model default', function (string $definition): void {
+    Schema::table('products', fn (Blueprint $table) => $table->softDeletes());
+    UnvalidatedProductsSync::$writeMode = WriteMode::Upsert;
+    UnvalidatedProductsSync::$model = CatalogueProduct::class;
+    UnvalidatedEloquentProductsSync::$model = CatalogueProduct::class;
+    config()->set('data-sync.syncs', [$definition]);
+    Product::query()->create(['sku' => 'A-1', 'name' => 'Old', 'category' => 'published']);
+    Storage::disk('incoming')->put('unvalidated.csv', "SKU,NAME\nA-1,New\nB-2,Beta\n");
+
+    // The match column is not fillable, which strict models refuse to fill.
+    Model::preventSilentlyDiscardingAttributes();
+
+    try {
+        app(SyncManager::class)->run((new $definition)->name());
+    } finally {
+        Model::preventSilentlyDiscardingAttributes(false);
+    }
+
+    expect(Product::query()->orderBy('sku')->get(['name', 'category'])->toArray())->toBe([
+        ['name' => 'New', 'category' => 'published'],
+        ['name' => 'Beta', 'category' => 'draft'],
+    ]);
+})->with([UnvalidatedProductsSync::class, UnvalidatedEloquentProductsSync::class]);
+
+it('counts a bulk write to a soft-deleted record as an update', function (): void {
+    Schema::table('products', fn (Blueprint $table) => $table->softDeletes());
+    UnvalidatedProductsSync::$writeMode = WriteMode::Upsert;
+    UnvalidatedProductsSync::$model = CatalogueProduct::class;
+    config()->set('data-sync.syncs', [UnvalidatedProductsSync::class]);
+    Product::query()->create(['sku' => 'A-1', 'name' => 'Old', 'deleted_at' => now()]);
+    Storage::disk('incoming')->put('unvalidated.csv', "SKU,NAME\nA-1,New\n");
+
+    $result = app(SyncManager::class)->run('unvalidated-products')->runs[0];
+
+    expect($result->created)->toBe(0)
+        ->and($result->updated)->toBe(1);
 });

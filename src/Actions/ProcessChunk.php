@@ -13,9 +13,13 @@ use ByRcsc\LaravelDataSync\Enums\WriteStrategy;
 use ByRcsc\LaravelDataSync\Models\SyncRowFailure;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\Support\BulkWriteAttributes;
+use ByRcsc\LaravelDataSync\Support\ErrorText;
 use ByRcsc\LaravelDataSync\Support\RowIdentity;
 use Illuminate\Contracts\Validation\Factory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Database\Eloquent\SoftDeletingScope;
+use Illuminate\Database\QueryException;
 use Throwable;
 
 /**
@@ -65,6 +69,7 @@ final readonly class ProcessChunk
         $outcomes = [];
         $failed = 0;
         $bulkRows = [];
+        $bulkOutcomes = [];
 
         foreach ($rows as $row) {
             if ($row->duplicate) {
@@ -78,7 +83,10 @@ final readonly class ProcessChunk
                     $definition,
                     $run,
                     $row,
-                    ['row' => [$row->exception?->getMessage() ?? 'The row could not be mapped.']],
+                    ['row' => [$row->exception instanceof Throwable
+                        ? ErrorText::for($row->exception)
+                        : 'The row could not be mapped.']],
+                    $row->exception,
                 );
                 $failed++;
 
@@ -100,28 +108,54 @@ final readonly class ProcessChunk
             }
 
             if ($dryRun) {
-                $outcomes[] = $this->predictOutcome($definition, $row->mapped);
+                $outcomes[] = $this->predictOutcome(
+                    $definition,
+                    $row->mapped,
+                    bulk: $writeStrategy === WriteStrategy::Bulk,
+                );
 
                 continue;
             }
 
             if ($writeStrategy === WriteStrategy::Eloquent) {
-                $outcomes[] = $this->writeWithEloquent($definition, $row->mapped);
+                $outcome = $this->saveRow($definition, $run, $row, $row->mapped, $writeStrategy);
+
+                if ($outcome instanceof RowOutcome) {
+                    $outcomes[] = $outcome;
+                } else {
+                    $failed++;
+                }
 
                 continue;
             }
 
-            $outcome = $this->predictOutcome($definition, $row->mapped);
-            $outcomes[] = $outcome;
+            $outcome = $this->predictOutcome($definition, $row->mapped, bulk: true);
 
-            if ($outcome !== RowOutcome::Skipped) {
-                $bulkRows[] = BulkWriteAttributes::for($definition->model(), $row->mapped);
+            if ($outcome === RowOutcome::Skipped) {
+                $outcomes[] = $outcome;
+
+                continue;
+            }
+
+            $bulkRows[] = $row;
+            $bulkOutcomes[] = $outcome;
+        }
+
+        if ($bulkRows !== [] && ! $this->saveBulk($definition, $bulkRows)) {
+            $bulkOutcomes = [];
+
+            foreach ($bulkRows as $row) {
+                $outcome = $this->saveRow($definition, $run, $row, $row->mapped ?? [], $writeStrategy);
+
+                if ($outcome instanceof RowOutcome) {
+                    $bulkOutcomes[] = $outcome;
+                } else {
+                    $failed++;
+                }
             }
         }
 
-        if ($bulkRows !== []) {
-            $this->writeBulk($definition, $bulkRows);
-        }
+        $outcomes = [...$outcomes, ...$bulkOutcomes];
 
         return new ChunkResult(
             total: count($rows),
@@ -133,13 +167,95 @@ final readonly class ProcessChunk
     }
 
     /**
+     * Writes every row in one statement. Returns false, with nothing written,
+     * when the database rejects a row, so the caller can find which one.
+     *
+     * @param  non-empty-list<ChunkRow>  $rows
+     */
+    private function saveBulk(SyncDefinition $definition, array $rows): bool
+    {
+        $modelClass = $definition->model();
+        $mapped = array_map(fn (ChunkRow $row): array => $row->mapped ?? [], $rows);
+
+        try {
+            (new $modelClass)->getConnection()->transaction(fn () => $this->writeBulk($definition, $mapped));
+        } catch (QueryException $exception) {
+            if (! $this->rejectsRow($exception)) {
+                throw $exception;
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Writes one row in its own savepoint. A row the database rejects is recorded
+     * as a row failure and returns null, and the rest of the chunk stays written.
+     *
+     * @param  array<string, mixed>  $mapped
+     */
+    private function saveRow(
+        SyncDefinition $definition,
+        SyncRun $run,
+        ChunkRow $row,
+        array $mapped,
+        WriteStrategy $writeStrategy,
+    ): ?RowOutcome {
+        $modelClass = $definition->model();
+        $connection = (new $modelClass)->getConnection();
+
+        try {
+            if ($writeStrategy === WriteStrategy::Eloquent) {
+                return $connection->transaction(fn (): RowOutcome => $this->writeWithEloquent($definition, $mapped));
+            }
+
+            $outcome = $this->predictOutcome($definition, $mapped, bulk: true);
+
+            if ($outcome !== RowOutcome::Skipped) {
+                $connection->transaction(fn () => $this->writeBulk($definition, [$mapped]));
+            }
+
+            return $outcome;
+        } catch (QueryException $exception) {
+            if (! $this->rejectsRow($exception)) {
+                throw $exception;
+            }
+
+            $this->recordFailure($definition, $run, $row, ['row' => [ErrorText::for($exception)]], $exception);
+
+            return null;
+        }
+    }
+
+    /**
+     * Whether the database refused the row's own values. Any other error, such as
+     * a deadlock or a lost connection, says nothing about the row and has to fail
+     * the run.
+     */
+    private function rejectsRow(QueryException $exception): bool
+    {
+        $class = substr((string) $exception->getCode(), 0, 2);
+        $driverCode = $exception->errorInfo[1] ?? null;
+
+        // Class 22 is a data exception and 23 a constraint violation. MySQL
+        // reports a wrong value for the column type (1366) and a failed CHECK
+        // (3819) under its general error state instead.
+        return in_array($class, ['22', '23'], true)
+            || ($class === 'HY' && in_array($driverCode, [1366, 3819], true));
+    }
+
+    /**
      * @param  array<string, mixed>  $row
      */
     private function writeWithEloquent(SyncDefinition $definition, array $row): RowOutcome
     {
         $modelClass = $definition->model();
         /** @var Model $model */
-        $model = $modelClass::query()->firstOrNew(RowIdentity::attributes($definition->matchOn(), $row));
+        $model = $modelClass::query()
+            ->where(RowIdentity::attributes($definition->matchOn(), $row))
+            ->first() ?? new $modelClass;
 
         if ($model->exists && $definition->writeMode() === WriteMode::CreateOnly) {
             return RowOutcome::Skipped;
@@ -169,12 +285,26 @@ final readonly class ProcessChunk
      *
      * @param  array<string, mixed>  $row
      */
-    private function predictOutcome(SyncDefinition $definition, array $row): RowOutcome
+    private function predictOutcome(SyncDefinition $definition, array $row, bool $bulk): RowOutcome
     {
         $modelClass = $definition->model();
-        $exists = $modelClass::query()
-            ->where(RowIdentity::attributes($definition->matchOn(), $row))
-            ->exists();
+        $identity = RowIdentity::attributes($definition->matchOn(), $row);
+        $exists = $modelClass::query()->where($identity)->exists();
+
+        // A soft-deleted record still holds the unique key a bulk write conflicts
+        // on, so the write updates that record rather than creating one.
+        if (! $exists && $bulk && in_array(SoftDeletes::class, class_uses_recursive($modelClass), true)) {
+            $trashed = $modelClass::query()
+                ->withoutGlobalScope(SoftDeletingScope::class)
+                ->where($identity)
+                ->exists();
+
+            if ($trashed) {
+                return $definition->writeMode() === WriteMode::Upsert
+                    ? RowOutcome::Updated
+                    : RowOutcome::Skipped;
+            }
+        }
 
         if ($exists && $definition->writeMode() === WriteMode::CreateOnly) {
             return RowOutcome::Skipped;
@@ -188,27 +318,26 @@ final readonly class ProcessChunk
     }
 
     /**
-     * @param  list<array<string, mixed>>  $rows
+     * @param  non-empty-list<array<string, mixed>>  $rows
      */
     private function writeBulk(SyncDefinition $definition, array $rows): void
     {
         $modelClass = $definition->model();
-        $updates = array_values(array_diff(
-            array_keys($rows[0]),
-            $definition->matchOn(),
-            [(new $modelClass)->getCreatedAtColumn()],
-        ));
+        $written = array_map(
+            fn (array $row): array => BulkWriteAttributes::for($modelClass, $row),
+            $rows,
+        );
 
-        if ($definition->writeMode() === WriteMode::CreateOnly || $updates === []) {
-            $modelClass::query()->insertOrIgnore($rows);
+        if ($definition->writeMode() === WriteMode::CreateOnly) {
+            $modelClass::query()->insert($written);
 
             return;
         }
 
         $modelClass::query()->upsert(
-            $rows,
+            $written,
             $definition->matchOn(),
-            $updates,
+            BulkWriteAttributes::updated($modelClass, $rows, $written, $definition->matchOn()),
         );
     }
 
@@ -228,13 +357,25 @@ final readonly class ProcessChunk
         SyncRun $run,
         ChunkRow $row,
         array $errors,
+        ?Throwable $exception = null,
     ): void {
+        $payload = $definition->captureFailedPayloads() ? $row->raw : null;
+
+        if ($payload !== null && json_encode($payload) === false) {
+            $payload = null;
+            $errors['payload'] = ['The row is not valid UTF-8, so its payload was not captured.'];
+        }
+
+        foreach ($errors as $field => $messages) {
+            $errors[$field] = array_map(ErrorText::fit(...), $messages);
+        }
+
         SyncRowFailure::query()->create([
             'sync_run_id' => $run->getKey(),
             'row_number' => $row->rowNumber,
-            'payload' => $definition->captureFailedPayloads() ? $row->raw : null,
+            'payload' => $payload,
             'errors' => $errors,
-            'exception' => $row->exception?->getMessage(),
+            'exception' => $exception instanceof Throwable ? ErrorText::for($exception) : null,
         ]);
     }
 }

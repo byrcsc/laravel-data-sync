@@ -38,4 +38,32 @@ final class BulkWriteAttributes
 
         return $model->getAttributes();
     }
+
+    /**
+     * The columns an upsert overwrites on a record that already exists. A model's
+     * `$attributes` defaults are for new records, so a default column is left out
+     * unless the sync maps it or a mutator set it.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  non-empty-list<array<string, mixed>>  $rows  the mapped rows
+     * @param  non-empty-list<array<string, mixed>>  $written  what for() returned for them
+     * @param  list<string>  $matchOn
+     * @return list<string>
+     */
+    public static function updated(string $modelClass, array $rows, array $written, array $matchOn): array
+    {
+        $model = new $modelClass;
+        $kept = [...$matchOn, $model->getCreatedAtColumn()];
+        $mapped = array_replace(...$rows);
+
+        foreach ($model->getAttributes() as $column => $default) {
+            $values = array_unique(array_column($written, $column), SORT_REGULAR);
+
+            if (! array_key_exists($column, $mapped) && $values === [$default]) {
+                $kept[] = $column;
+            }
+        }
+
+        return array_values(array_diff(array_keys($written[0]), $kept));
+    }
 }

@@ -483,8 +483,10 @@ command, so with many sources call `$event->runInBackground()` in
 - The `sync_files` ledger is never pruned; runs, failed rows, and archived files
   are. `sync:prune` does not sweep the staging disk, so successful runs leave
   their staged copy behind.
-- Rows that fail are recorded and the run continues. `maxErrors()` is the only
-  thing that stops a bad feed part way.
+- Rows that fail are recorded and the run continues, including a row the database
+  rejects for its values. `maxErrors()` is the only limit on how many. Any other
+  exception, such as one from `beforeSave()` or `afterSave()` or a lost connection,
+  fails the run.
 - An API or database definition's watermark advances only when a run lands in
   `completed`. A failed or partially failed run leaves it alone, so the next
   fetch reads the same window again. A fetch that returns no records is still a
