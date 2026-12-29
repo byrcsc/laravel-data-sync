@@ -43,7 +43,7 @@ final class NdjsonReader implements Reader
             }
 
             try {
-                $decoded = json_decode($line, false, flags: JSON_THROW_ON_ERROR);
+                $decoded = json_decode($line, false, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
             } catch (JsonException $exception) {
                 throw new RuntimeException(
                     "Could not decode NDJSON line [{$lineNumber}]: {$exception->getMessage()}",

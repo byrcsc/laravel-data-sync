@@ -116,6 +116,11 @@ final class CsvReader implements Reader
         while (($values = $this->readRow($stream)) !== null) {
             $rowNumber++;
 
+            // fgetcsv() returns a single null for a blank line.
+            if ($values === [null]) {
+                continue;
+            }
+
             if (! $this->usesHeader) {
                 if ($rowNumber === 1) {
                     $values[0] = $this->stripBom($values[0] ?? '');

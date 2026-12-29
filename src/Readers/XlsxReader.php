@@ -105,7 +105,16 @@ final class XlsxReader implements Reader
      */
     private function values(Row $row): array
     {
-        return array_map(ReaderValue::normalize(...), $row->toArray());
+        return array_map($this->value(...), $row->toArray());
+    }
+
+    /**
+     * Excel shows 15 significant digits but stores the binary value, so a cell
+     * that reads 14.6 can be saved as 14.600000000000001.
+     */
+    private function value(mixed $value): ?string
+    {
+        return ReaderValue::normalize(is_float($value) ? (float) sprintf('%.15G', $value) : $value);
     }
 
     /**

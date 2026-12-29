@@ -62,6 +62,10 @@ final class FixedWidthReader implements Reader
             $line = rtrim($line, "\r\n");
             $width = strlen($line);
 
+            if ($width === 0) {
+                continue;
+            }
+
             if ($width < $requiredWidth) {
                 throw new RuntimeException(
                     "Fixed-width line [{$lineNumber}] is {$width} bytes; configured columns require {$requiredWidth} bytes.",

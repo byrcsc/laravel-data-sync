@@ -2,7 +2,10 @@
 
 declare(strict_types=1);
 
+use ByRcsc\LaravelDataSync\Contracts\Reader;
 use ByRcsc\LaravelDataSync\Definitions\Format;
+use OpenSpout\Common\Entity\Row;
+use OpenSpout\Writer\XLSX\Writer;
 
 it('reports the configured path when a JSON row array cannot be found', function (): void {
     $stream = fopen('php://memory', 'w+b');
@@ -83,3 +86,60 @@ it('rejects truncated fixed-width records with the source line', function (): vo
 
     fclose($stream);
 });
+
+it('keeps every digit of a JSON number', function (string $number, string $read): void {
+    $stream = fopen('php://memory', 'w+b');
+    fwrite($stream, "[{\"PRICE\":{$number}}]");
+    rewind($stream);
+    $json = iterator_to_array(Format::json()->rows($stream), false);
+    ftruncate($stream, 0);
+    rewind($stream);
+    fwrite($stream, "{\"PRICE\":{$number}}\n");
+    rewind($stream);
+
+    expect($json)->toBe([['PRICE' => $read]])
+        ->and(iterator_to_array(Format::ndjson()->rows($stream), false))->toBe([['PRICE' => $read]]);
+
+    fclose($stream);
+})->with([
+    'more than 14 digits' => ['1234567890123.45', '1234567890123.45'],
+    'more than 64 bits' => ['12345678901234567890', '12345678901234567890'],
+    'a whole float' => ['5.0', '5'],
+]);
+
+it('reads a spreadsheet number with the 15 digits Excel shows', function (string $stored, string $read): void {
+    $path = tempnam(sys_get_temp_dir(), 'xlsx');
+    $writer = new Writer;
+    $writer->openToFile($path);
+    $writer->addRow(Row::fromValues(['PRICE']));
+    $writer->addRow(Row::fromValues([1.5]));
+    $writer->close();
+    // The writer rounds, so the stored digits are put into the sheet directly.
+    $zip = new ZipArchive;
+    $zip->open($path);
+    $sheet = (string) $zip->getFromName('xl/worksheets/sheet1.xml');
+    $zip->addFromString('xl/worksheets/sheet1.xml', str_replace('<v>1.5</v>', "<v>{$stored}</v>", $sheet));
+    $zip->close();
+    $stream = fopen($path, 'rb');
+
+    expect(iterator_to_array(Format::xlsx()->rows($stream), false))->toBe([['PRICE' => $read]]);
+
+    fclose($stream);
+    unlink($path);
+})->with([
+    'binary noise' => ['14.600000000000001', '14.6'],
+    '15 digits' => ['1234567890123.45', '1234567890123.45'],
+]);
+
+it('skips blank lines without losing the row numbers', function (Reader $format, string $contents): void {
+    $stream = fopen('php://memory', 'w+b');
+    fwrite($stream, $contents);
+    rewind($stream);
+
+    expect(array_keys(iterator_to_array($format->rows($stream))))->toBe([2, 4]);
+
+    fclose($stream);
+})->with([
+    'csv' => fn (): array => [Format::csv(), "SKU,NAME\nA-1,Alpha\n\nB-2,Beta\n\n"],
+    'fixed width' => fn (): array => [Format::fixedWidth()->column('SKU', 0, 3), "\nA-1\n\nB-2\n\n"],
+]);

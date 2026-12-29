@@ -75,7 +75,7 @@ final class JsonReader implements Reader
         }
 
         try {
-            $document = json_decode($contents, true, flags: JSON_THROW_ON_ERROR);
+            $document = json_decode($contents, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
         } catch (JsonException $exception) {
             throw new RuntimeException(
                 "Could not decode the JSON document: {$exception->getMessage()}",
