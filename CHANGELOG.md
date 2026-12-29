@@ -7,6 +7,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-29
+
+Fixes for retries, dry runs, queued runs, and rejected rows. No definition
+needs a code change and no migration is needed, but some runs now end
+differently, so read "Changed" before you upgrade.
+
+If your application calls `Date::use(CarbonImmutable::class)`, check
+`data-sync.retention` first. `sync:prune` failed in such an application before,
+so its first run after the upgrade deletes everything already past its
+retention.
+
+### Changed
+
+- An `atomic()` file with a failed row is now rolled back and its run fails. The
+  row failures are kept. Before, the good rows were written and the run ended in
+  `completed_with_errors`.
+- A row the database rejects, such as one that breaks a constraint, is recorded
+  as a row failure and the rest of the file is written. Before, it failed the
+  run.
+- `sync:run` carries on after a failed file or definition, then exits with a
+  failure.
+- A file or snapshot whose contents changed and then changed back is processed
+  again.
+- Queued file jobs run once, whatever `--tries` the worker sets. Use
+  `sync:retry` after a failure.
+- `sync:retry --failed-rows` refuses a dry run and a failed atomic run, and warns
+  when newer data has run since the original run.
+- A source that cannot be listed now fails the run. An empty source directory is
+  no longer an error.
+
+### Fixed
+
+- `deleteOriginal()` and `moveTo()` no longer remove a source file that was
+  replaced after it was read.
+- A failed-row retry of a run that stopped early leaves the file eligible.
+  Before, it marked the file completed and its unread rows never landed.
+- A failed-row retry of an API or database run leaves the snapshot open while
+  rows still fail, and moves the watermark once they all land.
+- A failed-row retry that stops with an exception gives the ledger file back the
+  status it had.
+- A dry run leaves an existing ledger entry, and the staged file of a waiting
+  run, alone.
+- An `orWhere()` in a database definition's `query()` no longer reads rows
+  outside the page and watermark bounds.
+- A bulk upsert no longer resets unmapped columns to the model's default values.
+- `WriteMode::CreateOnly` no longer hides rows the database rejected or counts
+  them as created.
+- A bulk write to a soft-deleted record counts as an update.
+- A queued run ends as failed when archiving fails or its worker dies, so
+  `sync:retry` accepts it.
+- A file queued twice before the worker starts is processed once.
+- A listener that throws is reported and no longer fails or stalls the run.
+- A run whose errors do not fit `error_summary` now ends, with the most frequent
+  errors kept.
+- A failed row that is not valid UTF-8 no longer stops the run.
+- Long JSON numbers keep their digits, and spreadsheet numbers are read with the
+  15 digits Excel shows.
+- Blank lines in CSV and fixed-width files are skipped.
+- `sync:prune` works when the application calls
+  `Date::use(CarbonImmutable::class)`. Before, every retention value that was not
+  null stopped the command with a type error.
+
+### Security
+
+- OpenSpout 4.33.1 is now the lowest version allowed. Earlier 4.x versions can
+  run out of memory on a crafted XLSX file (GHSA-84qc-g7hh-cwgg).
+- `error_summary` and row failures no longer store the SQL or the row values of a
+  database error.
+
+### After upgrading
+
+- A snapshot that 2.1.0 wrongly marked completed stays completed. Run the
+  definition once with `--force` to read it again.
+
 ## [2.1.0] - 2026-11-09
 
 Database sources. A sync definition can now read rows from any connection in
@@ -191,7 +265,8 @@ through to the audit trail.
   `workbench/README.md`. Development tooling only — it is excluded from the
   Composer dist archive and is not covered by CI.
 
-[Unreleased]: https://github.com/byrcsc/laravel-data-sync/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/byrcsc/laravel-data-sync/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/byrcsc/laravel-data-sync/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/byrcsc/laravel-data-sync/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/byrcsc/laravel-data-sync/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/byrcsc/laravel-data-sync/releases/tag/v1.0.0
