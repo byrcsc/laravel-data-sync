@@ -6,6 +6,7 @@ namespace ByRcsc\LaravelDataSync\Models;
 
 use ByRcsc\LaravelDataSync\Enums\SyncFileStatus;
 use ByRcsc\LaravelDataSync\Support\TableNames;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Str;
@@ -21,6 +22,7 @@ use Illuminate\Support\Str;
  * @property int $mtime
  * @property SyncFileStatus $status
  * @property mixed $pending_watermark
+ * @property CarbonImmutable $first_seen_at When the source last had this payload as a new or changed one.
  */
 final class SyncFile extends Model
 {

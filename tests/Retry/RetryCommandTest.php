@@ -322,3 +322,39 @@ it('warns when a replayed row may have replaced a newer value', function (): voi
         ->expectsOutputToContain('Newer data has run since')
         ->assertSuccessful();
 });
+
+it('does not read the newest file again after a retry of the file it replaced', function (): void {
+    config()->set('data-sync.syncs', [RetryProductsSync::class]);
+    $run = function (string $contents): void {
+        $this->travel(1)->minutes();
+        Storage::disk('incoming')->put('retry-products.csv', $contents);
+        $this->artisan('sync:run', ['name' => 'retry-products', '--now' => true])->assertSuccessful();
+    };
+    $run("SKU,NAME,PRICE\nA-1,,1.00\n");
+    $original = SyncRun::query()->sole();
+    $newest = "SKU,NAME,PRICE\nA-2,Beta,2.00\nA-3,Gamma,3.00\n";
+    $run($newest);
+
+    $this->artisan('sync:retry', ['run' => $original->ulid, '--failed-rows' => true])->assertSuccessful();
+    $run($newest);
+
+    expect(SyncRun::query()->count())->toBe(3);
+});
+
+it('does not call a retry of an older file newer data', function (): void {
+    config()->set('data-sync.syncs', [RetryProductsSync::class]);
+
+    foreach (["A-1,,1.00\n", "A-2,,2.00\nA-3,Gamma,3.00\n"] as $rows) {
+        $this->travel(1)->minutes();
+        Storage::disk('incoming')->put('retry-products.csv', "SKU,NAME,PRICE\n{$rows}");
+        $this->artisan('sync:run', ['name' => 'retry-products', '--now' => true])->assertSuccessful();
+    }
+
+    foreach (SyncRun::query()->orderBy('id')->get() as $run) {
+        $this->artisan('sync:retry', ['run' => $run->ulid, '--failed-rows' => true])->assertSuccessful();
+    }
+
+    [, , $olderRetry, $newerRetry] = SyncRun::query()->orderBy('id')->get()->all();
+    expect($olderRetry->warnings)->not->toBeNull()
+        ->and($newerRetry->warnings)->toBeNull();
+});

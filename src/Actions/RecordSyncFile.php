@@ -8,6 +8,7 @@ use ByRcsc\LaravelDataSync\Enums\RunStatus;
 use ByRcsc\LaravelDataSync\Enums\SyncFileStatus;
 use ByRcsc\LaravelDataSync\Models\SyncFile;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\QueryException;
 
 /**
@@ -71,7 +72,7 @@ final class RecordSyncFile
     }
 
     /**
-     * Whether a different payload has run since this one last did. Contents that
+     * Whether a newer payload has run since this one last did. Contents that
      * changed and then changed back have to be processed again, or the models keep
      * the values from in between. A file source passes the path, because a
      * directory holds other files that say nothing about this one.
@@ -79,11 +80,7 @@ final class RecordSyncFile
     public function replacedSince(SyncFile $file, ?string $path = null): bool
     {
         $lastRun = $file->runs()->where('dry_run', false)->max('id');
-        $later = SyncRun::query()
-            ->where('definition', $file->definition)
-            ->where('dry_run', false)
-            ->where('sync_file_id', '!=', $file->getKey())
-            ->where('id', '>', is_numeric($lastRun) ? (int) $lastRun : 0);
+        $later = $this->newerPayloadRuns($file, is_numeric($lastRun) ? (int) $lastRun : 0);
 
         if ($path !== null) {
             $later->whereRelation('file', 'path', $path);
@@ -93,17 +90,30 @@ final class RecordSyncFile
     }
 
     /**
-     * Whether a different payload of the same definition has written rows since
-     * this run.
+     * Whether a newer payload of the same definition has written rows since this
+     * run.
      */
     public function replacedAfter(SyncRun $run): bool
     {
-        return SyncRun::query()
-            ->where('definition', $run->definition)
-            ->where('dry_run', false)
-            ->where('sync_file_id', '!=', $run->sync_file_id)
-            ->where('id', '>', $run->getKey())
+        return $this->newerPayloadRuns($run->file()->firstOrFail(), $run->id)
             ->whereIn('status', [RunStatus::Completed, RunStatus::CompletedWithErrors])
             ->exists();
+    }
+
+    /**
+     * The runs after $runId of payloads the source had after this one. A retry of
+     * an older payload also makes a later run, but leaves first_seen_at alone.
+     *
+     * @return Builder<SyncRun>
+     */
+    private function newerPayloadRuns(SyncFile $file, int $runId): Builder
+    {
+        return SyncRun::query()
+            ->where('definition', $file->definition)
+            ->where('dry_run', false)
+            ->where('id', '>', $runId)
+            ->whereHas('file', fn (Builder $newer): Builder => $newer
+                ->whereKeyNot($file->getKey())
+                ->where('first_seen_at', '>=', $file->first_seen_at));
     }
 }
