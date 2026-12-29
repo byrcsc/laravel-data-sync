@@ -41,10 +41,27 @@ final readonly class SourceQuery
         $query = $this->definitionQuery($definition)->reorder();
 
         if ($query->unions === null || $query->unions === []) {
-            return $query;
+            return $this->groupConditions($query);
         }
 
         return $query->newQuery()->fromSub($query, self::UNION_ALIAS);
+    }
+
+    /**
+     * Puts the definition's own conditions in one group. Without it, an orWhere()
+     * would let rows past the window and the page bound added after it.
+     */
+    private function groupConditions(Builder $query): Builder
+    {
+        if (count($query->wheres) < 2) {
+            return $query;
+        }
+
+        $group = $query->forNestedWhere();
+        $group->wheres = $query->wheres;
+        $query->wheres = [['type' => 'Nested', 'query' => $group, 'boolean' => 'and']];
+
+        return $query;
     }
 
     public function schema(DatabaseSyncDefinition $definition): SchemaBuilder

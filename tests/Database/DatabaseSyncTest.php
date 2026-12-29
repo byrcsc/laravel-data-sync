@@ -12,6 +12,7 @@ use ByRcsc\LaravelDataSync\Tests\Stubs\CompositeKeyDatabaseSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\DatabaseProductsSync;
 use ByRcsc\LaravelDataSync\Tests\Stubs\DatabaseProductSyncDefinition;
 use ByRcsc\LaravelDataSync\Tests\Stubs\Product;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
@@ -230,4 +231,20 @@ it('validates at boot without opening the source connection', function (): void 
     app(DefinitionValidator::class)->validate(new DatabaseProductsSync);
 
     expect(true)->toBeTrue();
+});
+
+it('pages a query whose conditions are joined with orWhere', function (): void {
+    app()->bind(DatabaseProductsSync::class, fn (): DatabaseProductsSync => new DatabaseProductsSync(
+        fn (Builder $query): Builder => $query->where('PRICE', '<', '3')->orWhere('PRICE', '>=', '3'),
+    ));
+    $pages = 0;
+    DB::connection('source')->listen(function (QueryExecuted $query) use (&$pages): void {
+        if (str_contains($query->sql, 'source_products') && ++$pages > 20) {
+            throw new RuntimeException('The page bound does not apply to every condition.');
+        }
+    });
+
+    $this->artisan('sync:run', ['name' => 'database-products', '--now' => true])->assertSuccessful();
+
+    expect(SyncRun::query()->sole()->rows_total)->toBe(5);
 });
