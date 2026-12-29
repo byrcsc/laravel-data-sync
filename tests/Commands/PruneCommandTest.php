@@ -8,9 +8,11 @@ use ByRcsc\LaravelDataSync\Enums\WriteStrategy;
 use ByRcsc\LaravelDataSync\Models\SyncFile;
 use ByRcsc\LaravelDataSync\Models\SyncRowFailure;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
+use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Filesystem\FilesystemManager;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\Storage;
 
 beforeEach(function (): void {
@@ -28,10 +30,12 @@ beforeEach(function (): void {
 });
 
 afterEach(function (): void {
+    Date::useDefault();
     Carbon::setTestNow();
 });
 
-it('prunes all retention categories without touching the ledger or running work', function (): void {
+it('prunes all retention categories without touching the ledger or running work', function (string $dateClass): void {
+    Date::use($dateClass);
     $file = SyncFile::query()->create([
         'definition' => 'products',
         'checksum' => str_repeat('a', 64),
@@ -114,7 +118,10 @@ it('prunes all retention categories without touching the ledger or running work'
         ->and(Storage::disk('archive')->exists('data-sync/archive/products/protected.csv'))->toBeTrue()
         ->and(Storage::disk('failed')->exists('data-sync/failed/products/expired.csv'))->toBeFalse()
         ->and(Storage::disk('failed')->exists('data-sync/failed/products/current.csv'))->toBeTrue();
-});
+})->with([
+    'mutable dates' => [Carbon::class],
+    'immutable dates' => [CarbonImmutable::class],
+]);
 
 it('keeps every category forever when all retention values are null', function (): void {
     config()->set('data-sync.retention', [

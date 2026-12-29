@@ -10,6 +10,7 @@ use ByRcsc\LaravelDataSync\Models\SyncRowFailure;
 use ByRcsc\LaravelDataSync\Models\SyncRun;
 use ByRcsc\LaravelDataSync\Support\ArchiveArea;
 use ByRcsc\LaravelDataSync\Support\FailedArea;
+use Carbon\CarbonInterface;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Filesystem\FilesystemManager;
@@ -132,7 +133,7 @@ final readonly class PruneHistory
         return $deleted;
     }
 
-    private function cutoff(string $key): ?Carbon
+    private function cutoff(string $key): ?CarbonInterface
     {
         $days = config($key);
 
